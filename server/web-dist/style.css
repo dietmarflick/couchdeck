@@ -278,7 +278,7 @@ html, body {
 /* Host Game Picker */
 .game-picker {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: 8px;
 }
 
@@ -415,4 +415,232 @@ html, body {
   border-color: #fbbf24;
   background: #0e7490;
   color: #f8fafc;
+}
+
+.option-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.btn-toggle {
+  min-width: 58px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #94a3b8;
+  font-size: 0.9rem;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.btn-toggle-on {
+  background: #0e7490;
+  border-color: #22d3ee;
+  color: #f8fafc;
+}
+
+/* Battleship ('Schiffe versenken') Mobile Controller */
+.bs-shell {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: #071326;
+  padding: env(safe-area-inset-top) 10px env(safe-area-inset-bottom) 10px;
+  gap: 8px;
+}
+
+.bs-hud {
+  width: 100%;
+  max-width: 440px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 0.86rem;
+  border: 1px solid #1e3a5f;
+}
+
+.bs-hud-deploy {
+  background: #0f2544;
+  color: #38bdf8;
+}
+
+.bs-hud-your-turn {
+  background: #064e3b;
+  border-color: #22c55e;
+  color: #dcfce7;
+}
+
+.bs-hud-ready {
+  background: #14532d;
+  border-color: #22c55e;
+  color: #f0fdf4;
+}
+
+.bs-hud-action {
+  background: #7c2d12;
+  border-color: #f97316;
+  color: #ffedd5;
+}
+
+.bs-hud-wait {
+  background: #111930;
+  color: #94a3b8;
+}
+
+.bs-hud-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-hud-counts {
+  font-size: 0.78rem;
+  color: #cbd5e1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bs-notice {
+  width: 100%;
+  max-width: 440px;
+  background: #78350f;
+  border: 1px solid #f59e0b;
+  color: #fef3c7;
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.bs-hidden {
+  display: none !important;
+}
+
+.bs-tabs {
+  width: 100%;
+  max-width: 440px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.bs-tab {
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid #263656;
+  background: #0f172a;
+  color: #94a3b8;
+  font-weight: 700;
+  font-size: 0.88rem;
+}
+
+.bs-tab-active {
+  background: #0e7490;
+  border-color: #22d3ee;
+  color: #f8fafc;
+}
+
+.bs-board-wrap {
+  width: 100%;
+  max-width: 420px;
+  flex: 1 1 auto;
+  min-height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bs-board {
+  width: min(94vw, 400px, 52dvh);
+  height: min(94vw, 400px, 52dvh);
+  display: block;
+  touch-action: none;
+  border-radius: 10px;
+}
+
+.bs-panel {
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+
+.bs-ship-tray {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.bs-ship-chip {
+  min-width: 38px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 2px solid #334155;
+  background: #131c31;
+  color: #e2e8f0;
+  font-weight: 800;
+  font-size: 0.86rem;
+}
+
+.bs-ship-chip-placed {
+  background: #11324d;
+  border-color: #0ea5e9;
+  color: #bae6fd;
+}
+
+.bs-ship-chip-selected {
+  border-color: #facc15;
+  box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.35);
+}
+
+.bs-actions-row {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr;
+  gap: 8px;
+}
+
+.bs-act-btn {
+  padding: 10px 8px;
+  border-radius: 10px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #f8fafc;
+  font-weight: 700;
+  font-size: 0.84rem;
+}
+
+.bs-act-btn:disabled {
+  opacity: 0.4;
+}
+
+.bs-cta {
+  padding: 13px;
+}
+
+.bs-btn-fire {
+  padding: 15px;
+  background: #1e293b;
+  color: #94a3b8;
+  border: 2px solid #334155;
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+}
+
+.bs-btn-fire-armed {
+  background: #ea580c;
+  border-color: #facc15;
+  color: #ffffff;
+  box-shadow: 0 0 18px rgba(234, 88, 12, 0.45);
 }

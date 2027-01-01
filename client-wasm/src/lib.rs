@@ -1,9 +1,10 @@
 use js_sys::{ArrayBuffer, Function, Reflect, Uint8Array};
 use protocol::tracks::{build_track, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W};
 use protocol::{
-    decode, encode, AirHockeyInput, CarColor, ClientMessage, GameHudSnapshot, GameId, GameInput,
-    GameOptionKind, GameOptionValue, LobbyPhase, LobbySnapshot, MatchOutcome, PlayerId, PlayerRole,
-    RacePhase, ServerMessage, Side, TopDownRacerInput, TouchLayoutSpec, PROTOCOL_VERSION,
+    decode, encode, AirHockeyInput, BattleshipHudState, BattleshipInput, BattleshipPhase, CarColor,
+    ClientMessage, GameHudSnapshot, GameId, GameInput, GameOptionKind, GameOptionValue, LobbyPhase,
+    LobbySnapshot, MatchOutcome, PlacedShip, PlayerId, PlayerRole, PublicCell, RacePhase,
+    ServerMessage, ShipOrientation, Side, TopDownRacerInput, TouchLayoutSpec, PROTOCOL_VERSION,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,6 +15,12 @@ use web_sys::{
     HtmlCanvasElement, HtmlElement, HtmlInputElement, MessageEvent, PointerEvent, UrlSearchParams,
     WebSocket, Window,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BattleshipTab {
+    EnemyRadar,
+    MyFleet,
+}
 
 struct ControllerState {
     ws: WebSocket,
@@ -39,6 +46,13 @@ struct ControllerState {
     racer_throttle: f32,
     racer_steer: f32,
     dirty_racer: bool,
+    // Battleship mobile controller UI state
+    bs_selected_ship: u8,
+    bs_selected_was_unplaced: bool,
+    bs_orientation: ShipOrientation,
+    bs_tab: BattleshipTab,
+    bs_last_phase: Option<BattleshipPhase>,
+    bs_last_turn_mine: bool,
     input_seq: u32,
     raf_running: bool,
 }
@@ -113,6 +127,12 @@ pub fn start() -> Result<(), JsValue> {
         racer_throttle: 0.0,
         racer_steer: 0.0,
         dirty_racer: false,
+        bs_selected_ship: 0,
+        bs_selected_was_unplaced: true,
+        bs_orientation: ShipOrientation::Horizontal,
+        bs_tab: BattleshipTab::EnemyRadar,
+        bs_last_phase: None,
+        bs_last_turn_mine: false,
         input_seq: 0,
         raf_running: false,
     }));
@@ -226,6 +246,12 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.racer_throttle = 0.0;
                 st.racer_steer = 0.0;
                 st.dirty_racer = false;
+                st.bs_selected_ship = 0;
+                st.bs_selected_was_unplaced = true;
+                st.bs_orientation = ShipOrientation::Horizontal;
+                st.bs_tab = BattleshipTab::EnemyRadar;
+                st.bs_last_phase = None;
+                st.bs_last_turn_mine = false;
             }
             ServerMessage::GameHudUpdate(hud) => {
                 st.hud = Some(hud);
@@ -305,6 +331,10 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
             } => {
                 trigger_landscape_lock();
                 render_racer_pad(&doc, &root, state, car_color, time_trial);
+            }
+            TouchLayoutSpec::BattleshipPad { seat, grid_size } => {
+                trigger_unlock_orientation();
+                render_battleship_pad(&doc, &root, state, seat, grid_size);
             }
             _ => {
                 trigger_unlock_orientation();
@@ -663,11 +693,15 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
                             let _ = opts_box.append_child(&sec);
                         } else {
                             let row = doc.create_element("div").unwrap();
-                            row.set_class_name("option-row");
-                            let lbl = doc.create_element("div").unwrap();
-                            lbl.set_class_name("opt-label");
-                            lbl.set_text_content(Some(&spec.label));
-                            let _ = row.append_child(&lbl);
+                            row.set_class_name("option-row option-row-stack");
+                            row.set_inner_html(&format!(
+                                "<div class=\"opt-meta\">\
+                                   <div class=\"opt-label\">{}</div>\
+                                   <div class=\"opt-desc\">{}</div>\
+                                 </div>",
+                                escape_html(&spec.label),
+                                escape_html(&spec.description)
+                            ));
 
                             let pills = doc.create_element("div").unwrap();
                             pills.set_class_name("choice-pills");
@@ -703,12 +737,20 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
                         let row = doc.create_element("div").unwrap();
                         row.set_class_name("option-row");
                         row.set_inner_html(&format!(
-                            "<div class=\"opt-meta\"><div class=\"opt-label\">{}</div></div>",
-                            escape_html(&spec.label)
+                            "<div class=\"opt-meta\">\
+                               <div class=\"opt-label\">{}</div>\
+                               <div class=\"opt-desc\">{}</div>\
+                             </div>",
+                            escape_html(&spec.label),
+                            escape_html(&spec.description)
                         ));
                         let toggle: HtmlButtonElement =
                             doc.create_element("button").unwrap().dyn_into().unwrap();
-                        toggle.set_class_name("btn-step");
+                        toggle.set_class_name(if val {
+                            "btn-toggle btn-toggle-on"
+                        } else {
+                            "btn-toggle"
+                        });
                         toggle.set_text_content(Some(if val { "ON" } else { "OFF" }));
                         let state = Rc::clone(state);
                         let key = spec.key.clone();
@@ -762,6 +804,8 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
             } else {
                 "Start Race"
             }
+        } else if lobby.selected_game == GameId::Battleship && lobby.players.len() <= 1 {
+            "Start vs. Admiral Bot"
         } else {
             "Start Match"
         };
@@ -1466,6 +1510,858 @@ fn format_race_time(secs: f32) -> String {
     format!("{:02}:{:05.2}", mins, rem)
 }
 
+// ---------------------------------------------------------------------------
+// Battleship ('Schiffe versenken') Portrait Mobile Controller
+// ---------------------------------------------------------------------------
+
+const BS_LABEL_MARGIN: f64 = 22.0;
+
+fn bs_format_coord(col: u8, row: u8) -> String {
+    let letter = (b'A' + col.min(9)) as char;
+    format!("{}{}", letter, row + 1)
+}
+
+fn bs_ship_contains(ship: PlacedShip, col: u8, row: u8) -> bool {
+    match ship.orientation {
+        ShipOrientation::Horizontal => {
+            row == ship.row && col >= ship.col && col < ship.col + ship.length
+        }
+        ShipOrientation::Vertical => {
+            col == ship.col && row >= ship.row && row < ship.row + ship.length
+        }
+    }
+}
+
+fn render_battleship_pad(
+    doc: &Document,
+    root: &Element,
+    state: &Rc<RefCell<ControllerState>>,
+    _seat: u8,
+    _grid_size: u8,
+) {
+    let shell = doc.create_element("div").unwrap();
+    shell.set_class_name("bs-shell");
+
+    // Top HUD status bar
+    let hud = doc.create_element("div").unwrap();
+    hud.set_id("live-hud");
+    hud.set_class_name("bs-hud bs-hud-deploy");
+    hud.set_text_content(Some("Loading Battleship..."));
+    let _ = shell.append_child(&hud);
+
+    // Inline feedback notice (invalid placement etc.)
+    let notice = doc.create_element("div").unwrap();
+    notice.set_id("bs-notice");
+    notice.set_class_name("bs-notice bs-hidden");
+    let _ = shell.append_child(&notice);
+
+    // Battle mode tab switcher (Enemy Radar vs My Fleet)
+    let tabs = doc.create_element("div").unwrap();
+    tabs.set_id("bs-tabs");
+    tabs.set_class_name("bs-tabs bs-hidden");
+
+    let enemy_tab: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    enemy_tab.set_id("bs-tab-enemy");
+    enemy_tab.set_class_name("bs-tab bs-tab-active");
+    enemy_tab.set_text_content(Some("Enemy Radar"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state.borrow_mut().bs_tab = BattleshipTab::EnemyRadar;
+            update_live_hud(&state);
+        });
+        let _ = enemy_tab.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let mine_tab: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    mine_tab.set_id("bs-tab-mine");
+    mine_tab.set_class_name("bs-tab");
+    mine_tab.set_text_content(Some("My Fleet"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state.borrow_mut().bs_tab = BattleshipTab::MyFleet;
+            update_live_hud(&state);
+        });
+        let _ = mine_tab.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = tabs.append_child(&enemy_tab);
+    let _ = tabs.append_child(&mine_tab);
+    let _ = shell.append_child(&tabs);
+
+    // Interactive 10x10 Grid Canvas
+    let board_wrap = doc.create_element("div").unwrap();
+    board_wrap.set_class_name("bs-board-wrap");
+    let canvas: HtmlCanvasElement = doc.create_element("canvas").unwrap().dyn_into().unwrap();
+    canvas.set_id("bs-board");
+    canvas.set_class_name("bs-board");
+    let _ = board_wrap.append_child(&canvas);
+    let _ = shell.append_child(&board_wrap);
+
+    // Placement Panel (Ship tray + Rotate/Random/Clear + Ready button)
+    let place_panel = doc.create_element("div").unwrap();
+    place_panel.set_id("bs-placement-panel");
+    place_panel.set_class_name("bs-panel");
+
+    let tray = doc.create_element("div").unwrap();
+    tray.set_id("bs-ship-tray");
+    tray.set_class_name("bs-ship-tray");
+    let _ = place_panel.append_child(&tray);
+
+    let act_row = doc.create_element("div").unwrap();
+    act_row.set_class_name("bs-actions-row");
+
+    let rot_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    rot_btn.set_id("bs-rotate-btn");
+    rot_btn.set_class_name("bs-act-btn");
+    rot_btn.set_text_content(Some("Rotate: Horiz →"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let maybe_inplace = {
+                let mut st = state.borrow_mut();
+                st.bs_orientation = match st.bs_orientation {
+                    ShipOrientation::Horizontal => ShipOrientation::Vertical,
+                    ShipOrientation::Vertical => ShipOrientation::Horizontal,
+                };
+                let new_orient = st.bs_orientation;
+                let sel = st.bs_selected_ship as usize;
+                if let Some(GameHudSnapshot::Battleship(hud)) = &st.hud {
+                    if hud.phase == BattleshipPhase::Placement && !hud.my_ready {
+                        hud.my_ships.get(sel).and_then(|s| *s).map(|ship| {
+                            BattleshipInput::PlaceShip {
+                                ship_index: ship.id,
+                                col: ship.col,
+                                row: ship.row,
+                                orientation: new_orient,
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(inp) = maybe_inplace {
+                state
+                    .borrow()
+                    .send(&ClientMessage::GameInput(GameInput::Battleship(inp)));
+            }
+            update_live_hud(&state);
+        });
+        let _ = rot_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let rand_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    rand_btn.set_id("bs-random-btn");
+    rand_btn.set_class_name("bs-act-btn");
+    rand_btn.set_text_content(Some("Random"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state
+                .borrow()
+                .send(&ClientMessage::GameInput(GameInput::Battleship(
+                    BattleshipInput::AutoPlace,
+                )));
+        });
+        let _ = rand_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let clear_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    clear_btn.set_id("bs-clear-btn");
+    clear_btn.set_class_name("bs-act-btn");
+    clear_btn.set_text_content(Some("Clear"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                st.bs_selected_ship = 0;
+                st.bs_selected_was_unplaced = true;
+            }
+            state
+                .borrow()
+                .send(&ClientMessage::GameInput(GameInput::Battleship(
+                    BattleshipInput::ClearFleet,
+                )));
+        });
+        let _ = clear_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = act_row.append_child(&rot_btn);
+    let _ = act_row.append_child(&rand_btn);
+    let _ = act_row.append_child(&clear_btn);
+    let _ = place_panel.append_child(&act_row);
+
+    let ready_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    ready_btn.set_id("bs-ready-btn");
+    ready_btn.set_class_name("btn btn-primary bs-cta");
+    ready_btn.set_text_content(Some("READY FOR BATTLE"));
+    ready_btn.set_disabled(true);
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let is_ready = matches!(
+                &state.borrow().hud,
+                Some(GameHudSnapshot::Battleship(h)) if h.my_ready
+            );
+            let inp = if is_ready {
+                BattleshipInput::CancelReady
+            } else {
+                BattleshipInput::ConfirmReady
+            };
+            state
+                .borrow()
+                .send(&ClientMessage::GameInput(GameInput::Battleship(inp)));
+        });
+        let _ = ready_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = place_panel.append_child(&ready_btn);
+    let _ = shell.append_child(&place_panel);
+
+    // Battle Panel (Big FIRE CTA)
+    let battle_panel = doc.create_element("div").unwrap();
+    battle_panel.set_id("bs-battle-panel");
+    battle_panel.set_class_name("bs-panel bs-hidden");
+
+    let fire_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    fire_btn.set_id("bs-fire-btn");
+    fire_btn.set_class_name("btn bs-btn-fire");
+    fire_btn.set_text_content(Some("TAP ENEMY RADAR TO AIM"));
+    fire_btn.set_disabled(true);
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let fire_target = {
+                let st = state.borrow();
+                if let Some(GameHudSnapshot::Battleship(h)) = &st.hud {
+                    if h.phase == BattleshipPhase::Battle && h.is_my_turn {
+                        h.aim_cell
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((col, row)) = fire_target {
+                state
+                    .borrow()
+                    .send(&ClientMessage::GameInput(GameInput::Battleship(
+                        BattleshipInput::Fire { col, row },
+                    )));
+            }
+        });
+        let _ = fire_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = battle_panel.append_child(&fire_btn);
+    let _ = shell.append_child(&battle_panel);
+
+    let _ = root.append_child(&shell);
+
+    attach_battleship_board_handler(&canvas, state);
+    update_live_hud(state);
+}
+
+fn attach_battleship_board_handler(
+    canvas: &HtmlCanvasElement,
+    state: &Rc<RefCell<ControllerState>>,
+) {
+    let c = canvas.clone();
+    let state = Rc::clone(state);
+    let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
+        ev.prevent_default();
+        let rect = c.get_bounding_client_rect();
+        let side = rect.width().min(rect.height()).max(1.0);
+        let grid_px = (side - BS_LABEL_MARGIN - 4.0).max(1.0);
+        let rx = (ev.client_x() as f64) - rect.left() - BS_LABEL_MARGIN;
+        let ry = (ev.client_y() as f64) - rect.top() - BS_LABEL_MARGIN;
+        if rx < 0.0 || ry < 0.0 || rx >= grid_px || ry >= grid_px {
+            return;
+        }
+
+        let mut action: Option<BattleshipInput> = None;
+        let mut redraw_local = false;
+
+        {
+            let mut st = state.borrow_mut();
+            let Some(GameHudSnapshot::Battleship(hud)) = st.hud.clone() else {
+                return;
+            };
+            let n = hud.grid_size.max(1) as f64;
+            let col = ((rx / grid_px) * n).floor().clamp(0.0, n - 1.0) as u8;
+            let row = ((ry / grid_px) * n).floor().clamp(0.0, n - 1.0) as u8;
+
+            match hud.phase {
+                BattleshipPhase::Placement => {
+                    if hud.my_ready {
+                        return;
+                    }
+                    let sel = st.bs_selected_ship as usize;
+                    let sel_is_placed = hud.my_ships.get(sel).and_then(|s| *s).is_some();
+
+                    // If tapping a placed ship while our current ship is already placed, select that ship
+                    if sel_is_placed {
+                        if let Some((idx, tapped)) =
+                            hud.my_ships.iter().enumerate().find_map(|(i, s)| {
+                                s.filter(|sh| bs_ship_contains(*sh, col, row))
+                                    .map(|sh| (i, sh))
+                            })
+                        {
+                            if idx != sel {
+                                st.bs_selected_ship = idx as u8;
+                                st.bs_selected_was_unplaced = false;
+                                st.bs_orientation = tapped.orientation;
+                                redraw_local = true;
+                            } else {
+                                // Tapping currently selected placed ship again rotates it in place
+                                let next_orient = match tapped.orientation {
+                                    ShipOrientation::Horizontal => ShipOrientation::Vertical,
+                                    ShipOrientation::Vertical => ShipOrientation::Horizontal,
+                                };
+                                st.bs_orientation = next_orient;
+                                action = Some(BattleshipInput::PlaceShip {
+                                    ship_index: tapped.id,
+                                    col: tapped.col,
+                                    row: tapped.row,
+                                    orientation: next_orient,
+                                });
+                            }
+                        } else {
+                            action = Some(BattleshipInput::PlaceShip {
+                                ship_index: st.bs_selected_ship,
+                                col,
+                                row,
+                                orientation: st.bs_orientation,
+                            });
+                        }
+                    } else {
+                        st.bs_selected_was_unplaced = true;
+                        action = Some(BattleshipInput::PlaceShip {
+                            ship_index: st.bs_selected_ship,
+                            col,
+                            row,
+                            orientation: st.bs_orientation,
+                        });
+                    }
+                }
+                BattleshipPhase::Battle
+                    if st.bs_tab == BattleshipTab::EnemyRadar && hud.is_my_turn =>
+                {
+                    let idx = (row as usize) * (hud.grid_size as usize) + (col as usize);
+                    if hud.enemy_board.get(idx).copied() == Some(PublicCell::Unknown) {
+                        action = Some(BattleshipInput::AimCell { col, row });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(inp) = action {
+            state
+                .borrow()
+                .send(&ClientMessage::GameInput(GameInput::Battleship(inp)));
+        } else if redraw_local {
+            update_live_hud(&state);
+        }
+    });
+    let _ = canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+fn update_battleship_ui(doc: &Document, state: &Rc<RefCell<ControllerState>>) {
+    let (hud, selected_ship, orientation, tab) = {
+        let mut st = state.borrow_mut();
+        let Some(GameHudSnapshot::Battleship(hud)) = st.hud.clone() else {
+            return;
+        };
+
+        // Auto-switch to Enemy Radar when entering Battle or when turn becomes ours
+        if st.bs_last_phase != Some(hud.phase) {
+            if hud.phase == BattleshipPhase::Battle {
+                st.bs_tab = BattleshipTab::EnemyRadar;
+            }
+            st.bs_last_phase = Some(hud.phase);
+        }
+        if hud.is_my_turn && !st.bs_last_turn_mine {
+            st.bs_tab = BattleshipTab::EnemyRadar;
+        }
+        st.bs_last_turn_mine = hud.is_my_turn;
+
+        // Auto-advance selected ship to the next unplaced ship after placing one
+        if hud.phase == BattleshipPhase::Placement {
+            let sel = st.bs_selected_ship as usize;
+            if sel >= hud.fleet_spec.len() {
+                st.bs_selected_ship = 0;
+            }
+            let curr_placed = hud
+                .my_ships
+                .get(st.bs_selected_ship as usize)
+                .and_then(|s| *s)
+                .is_some();
+            if st.bs_selected_was_unplaced && curr_placed {
+                if let Some(next_unplaced) = hud.my_ships.iter().position(|s| s.is_none()) {
+                    st.bs_selected_ship = next_unplaced as u8;
+                    st.bs_selected_was_unplaced = true;
+                } else {
+                    st.bs_selected_was_unplaced = false;
+                }
+            }
+        }
+
+        (hud, st.bs_selected_ship, st.bs_orientation, st.bs_tab)
+    };
+
+    // 1. Update top HUD bar
+    if let Some(el) = doc.get_element_by_id("live-hud") {
+        let hud_cls = match hud.phase {
+            BattleshipPhase::Placement => {
+                if hud.my_ready {
+                    "bs-hud bs-hud-ready"
+                } else {
+                    "bs-hud bs-hud-deploy"
+                }
+            }
+            BattleshipPhase::Battle if hud.is_my_turn => "bs-hud bs-hud-your-turn",
+            BattleshipPhase::ShotResolve => "bs-hud bs-hud-action",
+            BattleshipPhase::Finished => "bs-hud bs-hud-ready",
+            _ => "bs-hud bs-hud-wait",
+        };
+        el.set_class_name(hud_cls);
+        el.set_inner_html(&format!(
+            "<span class=\"bs-hud-msg\">{}</span>\
+             <span class=\"bs-hud-counts\">You: {} &bull; Enemy: {}</span>",
+            escape_html(&hud.status_text),
+            hud.my_ships_remaining,
+            hud.enemy_ships_remaining
+        ));
+    }
+
+    // 2. Update feedback notice
+    if let Some(notice) = doc.get_element_by_id("bs-notice") {
+        if let Some(msg) = &hud.feedback_notice {
+            notice.set_class_name("bs-notice");
+            notice.set_text_content(Some(msg));
+        } else {
+            notice.set_class_name("bs-notice bs-hidden");
+            notice.set_text_content(Some(""));
+        }
+    }
+
+    // 3. Toggle Placement vs Battle panels & tabs
+    let in_placement = hud.phase == BattleshipPhase::Placement;
+    if let Some(tabs) = doc.get_element_by_id("bs-tabs") {
+        tabs.set_class_name(if in_placement {
+            "bs-tabs bs-hidden"
+        } else {
+            "bs-tabs"
+        });
+    }
+    if let Some(et) = doc.get_element_by_id("bs-tab-enemy") {
+        et.set_class_name(if tab == BattleshipTab::EnemyRadar {
+            "bs-tab bs-tab-active"
+        } else {
+            "bs-tab"
+        });
+    }
+    if let Some(mt) = doc.get_element_by_id("bs-tab-mine") {
+        mt.set_class_name(if tab == BattleshipTab::MyFleet {
+            "bs-tab bs-tab-active"
+        } else {
+            "bs-tab"
+        });
+    }
+    if let Some(pp) = doc.get_element_by_id("bs-placement-panel") {
+        pp.set_class_name(if in_placement {
+            "bs-panel"
+        } else {
+            "bs-panel bs-hidden"
+        });
+    }
+    if let Some(bp) = doc.get_element_by_id("bs-battle-panel") {
+        bp.set_class_name(if in_placement {
+            "bs-panel bs-hidden"
+        } else {
+            "bs-panel"
+        });
+    }
+
+    // 4. Update placement tray & buttons
+    if in_placement {
+        if let Some(tray) = doc.get_element_by_id("bs-ship-tray") {
+            tray.set_inner_html("");
+            for (idx, &len) in hud.fleet_spec.iter().enumerate() {
+                let placed = hud.my_ships.get(idx).and_then(|s| *s);
+                let btn: HtmlButtonElement =
+                    doc.create_element("button").unwrap().dyn_into().unwrap();
+                let mut cls = String::from("bs-ship-chip");
+                if idx as u8 == selected_ship {
+                    cls.push_str(" bs-ship-chip-selected");
+                }
+                if placed.is_some() {
+                    cls.push_str(" bs-ship-chip-placed");
+                }
+                btn.set_class_name(&cls);
+                btn.set_disabled(hud.my_ready);
+                let check = if placed.is_some() { "✓" } else { "" };
+                btn.set_text_content(Some(&format!("{}{}", len, check)));
+
+                let state_c = Rc::clone(state);
+                let orient_existing = placed.map(|s| s.orientation);
+                let is_unplaced = placed.is_none();
+                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                    {
+                        let mut st = state_c.borrow_mut();
+                        st.bs_selected_ship = idx as u8;
+                        st.bs_selected_was_unplaced = is_unplaced;
+                        if let Some(o) = orient_existing {
+                            st.bs_orientation = o;
+                        }
+                    }
+                    update_live_hud(&state_c);
+                });
+                let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+                cb.forget();
+                let _ = tray.append_child(&btn);
+            }
+        }
+
+        if let Some(el) = doc.get_element_by_id("bs-rotate-btn") {
+            if let Ok(b) = el.dyn_into::<HtmlButtonElement>() {
+                b.set_disabled(hud.my_ready);
+                b.set_text_content(Some(match orientation {
+                    ShipOrientation::Horizontal => "Rotate: Horiz →",
+                    ShipOrientation::Vertical => "Rotate: Vert ↓",
+                }));
+            }
+        }
+        if let Some(el) = doc.get_element_by_id("bs-random-btn") {
+            if let Ok(b) = el.dyn_into::<HtmlButtonElement>() {
+                b.set_disabled(hud.my_ready);
+            }
+        }
+        if let Some(el) = doc.get_element_by_id("bs-clear-btn") {
+            if let Ok(b) = el.dyn_into::<HtmlButtonElement>() {
+                b.set_disabled(hud.my_ready);
+            }
+        }
+        if let Some(el) = doc.get_element_by_id("bs-ready-btn") {
+            if let Ok(b) = el.dyn_into::<HtmlButtonElement>() {
+                let all_placed = hud.my_ships.iter().all(|s| s.is_some());
+                if hud.my_ready {
+                    b.set_disabled(false);
+                    b.set_class_name("btn btn-secondary bs-cta");
+                    b.set_text_content(Some("Edit Fleet (Cancel Ready)"));
+                } else {
+                    b.set_disabled(!all_placed);
+                    b.set_class_name("btn btn-primary bs-cta");
+                    b.set_text_content(Some(if all_placed {
+                        "READY FOR BATTLE"
+                    } else {
+                        "Place All Ships First"
+                    }));
+                }
+            }
+        }
+    } else if let Some(el) = doc.get_element_by_id("bs-fire-btn") {
+        if let Ok(b) = el.dyn_into::<HtmlButtonElement>() {
+            match hud.phase {
+                BattleshipPhase::Battle if hud.is_my_turn => {
+                    if let Some((c, r)) = hud.aim_cell {
+                        b.set_disabled(false);
+                        b.set_class_name("btn bs-btn-fire bs-btn-fire-armed");
+                        b.set_text_content(Some(&format!("FIRE AT {}!", bs_format_coord(c, r))));
+                    } else {
+                        b.set_disabled(true);
+                        b.set_class_name("btn bs-btn-fire");
+                        b.set_text_content(Some("TAP ENEMY RADAR TO AIM"));
+                    }
+                }
+                BattleshipPhase::ShotResolve => {
+                    b.set_disabled(true);
+                    b.set_class_name("btn bs-btn-fire");
+                    b.set_text_content(Some("SHELL IN FLIGHT..."));
+                }
+                BattleshipPhase::Finished => {
+                    b.set_disabled(true);
+                    b.set_class_name("btn bs-btn-fire");
+                    b.set_text_content(Some("MATCH COMPLETE!"));
+                }
+                _ => {
+                    b.set_disabled(true);
+                    b.set_class_name("btn bs-btn-fire");
+                    b.set_text_content(Some(&format!(
+                        "WAITING FOR {}...",
+                        hud.opponent_name.to_uppercase()
+                    )));
+                }
+            }
+        }
+    }
+
+    // 5. Redraw 10x10 board canvas
+    draw_battleship_phone_board(doc, &hud, selected_ship, tab);
+}
+
+fn draw_phone_ship_hull(
+    ctx: &CanvasRenderingContext2d,
+    ox: f64,
+    oy: f64,
+    cell: f64,
+    ship: PlacedShip,
+    fill: &str,
+    stroke: &str,
+) {
+    let horiz = ship.orientation == ShipOrientation::Horizontal;
+    let pad = cell * 0.14;
+    let x = ox + (ship.col as f64) * cell + pad;
+    let y = oy + (ship.row as f64) * cell + pad;
+    let w = (if horiz { ship.length } else { 1 } as f64) * cell - pad * 2.0;
+    let h = (if horiz { 1 } else { ship.length } as f64) * cell - pad * 2.0;
+
+    ctx.set_fill_style_str(fill);
+    ctx.set_stroke_style_str(stroke);
+    ctx.set_line_width(2.5);
+    ctx.fill_rect(x, y, w, h);
+    ctx.stroke_rect(x, y, w, h);
+}
+
+fn draw_battleship_phone_board(
+    doc: &Document,
+    hud: &BattleshipHudState,
+    selected_ship: u8,
+    tab: BattleshipTab,
+) {
+    let Some(el) = doc.get_element_by_id("bs-board") else {
+        return;
+    };
+    let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() else {
+        return;
+    };
+    let rect = canvas.get_bounding_client_rect();
+    let css_side = rect.width().min(rect.height()).max(160.0);
+    let dpr = window()
+        .map(|w| w.device_pixel_ratio().clamp(1.0, 2.0))
+        .unwrap_or(1.0);
+    let px_side = (css_side * dpr).round() as u32;
+    if canvas.width() != px_side || canvas.height() != px_side {
+        canvas.set_width(px_side);
+        canvas.set_height(px_side);
+    }
+
+    let Ok(Some(ctx_obj)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = ctx_obj.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+
+    ctx.save();
+    let _ = ctx.scale(dpr, dpr);
+
+    let n = hud.grid_size.max(1) as usize;
+    let ox = BS_LABEL_MARGIN;
+    let oy = BS_LABEL_MARGIN;
+    let grid_px = (css_side - BS_LABEL_MARGIN - 4.0).max(100.0);
+    let cell = grid_px / (n as f64);
+
+    // Background
+    ctx.set_fill_style_str("#071326");
+    ctx.fill_rect(0.0, 0.0, css_side, css_side);
+
+    // Coordinate labels
+    ctx.set_fill_style_str("#64748b");
+    ctx.set_font("700 11px system-ui, sans-serif");
+    ctx.set_text_align("center");
+    for c in 0..n {
+        let ch = ((b'A' + c as u8) as char).to_string();
+        let _ = ctx.fill_text(&ch, ox + (c as f64 + 0.5) * cell, oy - 6.0);
+    }
+    ctx.set_text_align("right");
+    for r in 0..n {
+        let _ = ctx.fill_text(
+            &format!("{}", r + 1),
+            ox - 6.0,
+            oy + (r as f64 + 0.5) * cell + 4.0,
+        );
+    }
+
+    let show_my_fleet = hud.phase == BattleshipPhase::Placement || tab == BattleshipTab::MyFleet;
+
+    // Ocean cells
+    for r in 0..n {
+        for c in 0..n {
+            ctx.set_fill_style_str(if (r + c) % 2 == 0 {
+                "#0b203a"
+            } else {
+                "#0e2645"
+            });
+            ctx.fill_rect(
+                ox + (c as f64) * cell,
+                oy + (r as f64) * cell,
+                cell - 1.0,
+                cell - 1.0,
+            );
+        }
+    }
+
+    // During Placement with no_touching: subtly shade exclusion cells around OTHER placed ships
+    if hud.phase == BattleshipPhase::Placement && hud.no_touching && !hud.my_ready {
+        let mut blocked = [false; 100];
+        for (idx, maybe_ship) in hud.my_ships.iter().enumerate() {
+            if idx == selected_ship as usize {
+                continue;
+            }
+            if let Some(ship) = maybe_ship {
+                for i in 0..ship.length {
+                    let (sc, sr) = match ship.orientation {
+                        ShipOrientation::Horizontal => (ship.col + i, ship.row),
+                        ShipOrientation::Vertical => (ship.col, ship.row + i),
+                    };
+                    for dr in -1i32..=1 {
+                        for dc in -1i32..=1 {
+                            let nc = sc as i32 + dc;
+                            let nr = sr as i32 + dr;
+                            if nc >= 0 && nr >= 0 && nc < n as i32 && nr < n as i32 {
+                                blocked[(nr as usize) * n + (nc as usize)] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ctx.set_fill_style_str("rgba(148, 163, 184, 0.10)");
+        for r in 0..n {
+            for c in 0..n {
+                if blocked[r * n + c] {
+                    ctx.fill_rect(
+                        ox + (c as f64) * cell + 1.0,
+                        oy + (r as f64) * cell + 1.0,
+                        cell - 3.0,
+                        cell - 3.0,
+                    );
+                }
+            }
+        }
+    }
+
+    // Draw ships (either My Fleet or Enemy Sunk Ships)
+    if show_my_fleet {
+        for (idx, maybe_ship) in hud.my_ships.iter().enumerate() {
+            if let Some(ship) = maybe_ship {
+                let is_sel = hud.phase == BattleshipPhase::Placement && idx as u8 == selected_ship;
+                let (fill, stroke) = if ship.sunk {
+                    ("#334155", "#ef4444")
+                } else if is_sel {
+                    ("#0891b2", "#facc15")
+                } else {
+                    ("#0e7490", "#38bdf8")
+                };
+                draw_phone_ship_hull(&ctx, ox, oy, cell, *ship, fill, stroke);
+            }
+        }
+    } else {
+        for &ship in &hud.enemy_sunk_ships {
+            draw_phone_ship_hull(&ctx, ox, oy, cell, ship, "#334155", "#ef4444");
+        }
+    }
+
+    // Draw shot markers
+    let cells = if show_my_fleet {
+        &hud.my_board_shots
+    } else {
+        &hud.enemy_board
+    };
+    for r in 0..n {
+        for c in 0..n {
+            let st = cells.get(r * n + c).copied().unwrap_or(PublicCell::Unknown);
+            let mx = ox + (c as f64 + 0.5) * cell;
+            let my = oy + (r as f64 + 0.5) * cell;
+            match st {
+                PublicCell::Unknown => {}
+                PublicCell::Cleared => {
+                    ctx.set_fill_style_str("rgba(100, 116, 139, 0.7)");
+                    ctx.begin_path();
+                    let _ = ctx.arc(mx, my, cell * 0.10, 0.0, std::f64::consts::TAU);
+                    ctx.fill();
+                }
+                PublicCell::Miss => {
+                    ctx.set_stroke_style_str("#7dd3fc");
+                    ctx.set_line_width(2.0);
+                    ctx.begin_path();
+                    let _ = ctx.arc(mx, my, cell * 0.28, 0.0, std::f64::consts::TAU);
+                    ctx.stroke();
+                }
+                PublicCell::Hit => {
+                    ctx.set_fill_style_str("rgba(234, 88, 12, 0.35)");
+                    ctx.begin_path();
+                    let _ = ctx.arc(mx, my, cell * 0.36, 0.0, std::f64::consts::TAU);
+                    ctx.fill();
+                    ctx.set_stroke_style_str("#f97316");
+                    ctx.set_line_width(3.0);
+                    let d = cell * 0.24;
+                    ctx.begin_path();
+                    ctx.move_to(mx - d, my - d);
+                    ctx.line_to(mx + d, my + d);
+                    ctx.move_to(mx + d, my - d);
+                    ctx.line_to(mx - d, my + d);
+                    ctx.stroke();
+                }
+                PublicCell::Sunk => {
+                    ctx.set_stroke_style_str("#ef4444");
+                    ctx.set_line_width(2.5);
+                    let d = cell * 0.20;
+                    ctx.begin_path();
+                    ctx.move_to(mx - d, my - d);
+                    ctx.line_to(mx + d, my + d);
+                    ctx.move_to(mx + d, my - d);
+                    ctx.line_to(mx - d, my + d);
+                    ctx.stroke();
+                }
+            }
+        }
+    }
+
+    // Draw aiming crosshair on Enemy Radar
+    if !show_my_fleet && hud.phase == BattleshipPhase::Battle && hud.is_my_turn {
+        if let Some((ac, ar)) = hud.aim_cell {
+            let ax = ox + (ac as f64) * cell;
+            let ay = oy + (ar as f64) * cell;
+            let mx = ax + cell * 0.5;
+            let my = ay + cell * 0.5;
+            ctx.set_fill_style_str("rgba(250, 204, 21, 0.22)");
+            ctx.fill_rect(ax + 1.0, ay + 1.0, cell - 2.0, cell - 2.0);
+            ctx.set_stroke_style_str("#facc15");
+            ctx.set_line_width(2.5);
+            ctx.stroke_rect(ax + 1.5, ay + 1.5, cell - 3.0, cell - 3.0);
+            ctx.begin_path();
+            let _ = ctx.arc(mx, my, cell * 0.30, 0.0, std::f64::consts::TAU);
+            ctx.stroke();
+        }
+    }
+
+    // Outer board frame
+    ctx.set_stroke_style_str(if hud.is_my_turn && !show_my_fleet {
+        "#22d3ee"
+    } else {
+        "#263656"
+    });
+    ctx.set_line_width(2.0);
+    ctx.stroke_rect(ox, oy, grid_px, grid_px);
+
+    ctx.restore();
+}
+
 fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
     let Ok(win) = window() else { return };
     let Ok(doc) = document(&win) else { return };
@@ -1528,6 +2424,10 @@ fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
                 )
             };
             el.set_inner_html(&format!("{}<span>{}</span>", swatch, status));
+        }
+        Some(GameHudSnapshot::Battleship(_)) => {
+            drop(st);
+            update_battleship_ui(&doc, state);
         }
         None => {}
     }

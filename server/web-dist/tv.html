@@ -124,6 +124,7 @@
     const GAME_NAMES = {
       AirHockey: "Air Hockey",
       TopDownRacer: "Top-Down Racer",
+      Battleship: "Battleship",
     };
 
     let tracks = [];
@@ -179,7 +180,8 @@
 
       const isPlayingAh = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
       const isPlayingRacer = snap.lobby.phase === "Playing" && snap.game && snap.game.TopDownRacer;
-      const playing = Boolean(isPlayingAh || isPlayingRacer);
+      const isPlayingBs = snap.lobby.phase === "Playing" && snap.game && snap.game.Battleship;
+      const playing = Boolean(isPlayingAh || isPlayingRacer || isPlayingBs);
 
       lobbyWrap.style.display = playing ? "none" : "flex";
       arenaWrap.style.display = playing ? "flex" : "none";
@@ -215,6 +217,19 @@
           <span>${formatRaceTime(g.race_elapsed_secs)}</span>
           <div class="racer-pills">${pills}</div>`;
         drawRacer(g, track);
+        return;
+      }
+
+      if (isPlayingBs) {
+        const g = snap.game.Battleship;
+        const p0 = g.players[0];
+        const p1 = g.players[1];
+        const bannerColor = g.phase === "Finished" ? "#22c55e" : g.phase === "ShotResolve" ? "#fb923c" : "#fbbf24";
+        document.getElementById("hud").innerHTML = `
+          <span style="color:#22d3ee;">${escapeHtml(p0.name)} <small style="color:#94a3b8;font-size:0.9rem;">(${p0.ships_remaining}/${p0.ships_total})</small></span>
+          <span style="color:${bannerColor};text-align:center;">${escapeHtml(g.status_banner)}</span>
+          <span style="color:#f43f5e;">${escapeHtml(p1.name)} <small style="color:#94a3b8;font-size:0.9rem;">(${p1.ships_remaining}/${p1.ships_total})</small></span>`;
+        drawBattleship(g);
         return;
       }
 
@@ -289,7 +304,9 @@
         st.style.color = "#22c55e";
         st.textContent = isRacer && snap.lobby.players.length === 1
           ? "Ready! Host can start Time Trial."
-          : "Ready! Host can press Start Match.";
+          : selGame === "Battleship" && snap.lobby.players.length === 1
+            ? "Ready! Host can start vs. Admiral Bot."
+            : "Ready! Host can press Start Match.";
       }
     }
 
@@ -633,6 +650,289 @@
       ctx.strokeStyle = "#f8fafc";
       ctx.lineWidth = 3;
       ctx.stroke();
+    }
+
+    function drawBattleshipHull(ctx, gx, gy, cell, ship, fillStyle, strokeStyle) {
+      const horiz = ship.orientation === "Horizontal";
+      const pad = cell * 0.14;
+      const x = gx + ship.col * cell + pad;
+      const y = gy + ship.row * cell + pad;
+      const w = (horiz ? ship.length : 1) * cell - pad * 2;
+      const h = (horiz ? 1 : ship.length) * cell - pad * 2;
+      const r = Math.min(w, h) * 0.45;
+      ctx.fillStyle = fillStyle;
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    function drawBattleship(g) {
+      const canvas = document.getElementById("rink");
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#071326";
+      ctx.fillRect(0, 0, w, h);
+
+      const n = g.grid_size || 10;
+      const topPad = 48;
+      const botPad = 112;
+      const sidePad = 46;
+      const midGap = Math.max(120, Math.min(220, w * 0.16));
+      const availW = (w - sidePad * 2 - midGap) / 2;
+      const availH = h - topPad - botPad;
+      const cell = Math.max(18, Math.floor(Math.min(availW / n, availH / n)));
+      const gw = cell * n;
+      const gh = cell * n;
+      const gy = Math.floor(topPad + (availH - gh) * 0.4);
+      const totalSpan = gw * 2 + midGap;
+      const leftGx = Math.floor((w - totalSpan) * 0.5);
+      const rightGx = leftGx + gw + midGap;
+      const gxFor = [leftGx, rightGx];
+      const accentFor = ["#22d3ee", "#f43f5e"];
+      const targetSeat = 1 - g.active_seat;
+
+      for (let seat = 0; seat < 2; seat++) {
+        const gx = gxFor[seat];
+        const p = g.players[seat];
+        const isTarget = (g.phase === "Battle" || g.phase === "ShotResolve") && seat === targetSeat;
+
+        // Board title
+        ctx.fillStyle = accentFor[seat];
+        ctx.font = "800 15px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`${p.name.toUpperCase()}'S WATERS`, gx + gw / 2, gy - 26);
+
+        // Coordinate labels A..J / 1..10
+        ctx.fillStyle = "#64748b";
+        ctx.font = "700 12px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        for (let c = 0; c < n; c++) {
+          ctx.fillText(String.fromCharCode(65 + c), gx + (c + 0.5) * cell, gy - 8);
+        }
+        ctx.textAlign = "right";
+        for (let r = 0; r < n; r++) {
+          ctx.fillText(String(r + 1), gx - 8, gy + (r + 0.5) * cell + 4);
+        }
+
+        // Border glow
+        ctx.strokeStyle = isTarget ? accentFor[1 - seat] : "#1e3a5f";
+        ctx.lineWidth = isTarget ? 4 : 2;
+        ctx.strokeRect(gx - 3, gy - 3, gw + 6, gh + 6);
+
+        // Ocean grid tiles
+        for (let r = 0; r < n; r++) {
+          for (let c = 0; c < n; c++) {
+            ctx.fillStyle = (r + c) % 2 === 0 ? "#0b203a" : "#0e2645";
+            ctx.fillRect(gx + c * cell, gy + r * cell, cell - 1, cell - 1);
+          }
+        }
+
+        // Reveal surviving unhit ships at Finished
+        if (g.phase === "Finished" && p.revealed_ships) {
+          for (const ship of p.revealed_ships) {
+            if (!ship.sunk) {
+              drawBattleshipHull(ctx, gx, gy, cell, ship, "rgba(15, 118, 110, 0.88)", "#5eead4");
+            }
+          }
+        }
+
+        // Sunk ships
+        for (const ship of (p.sunk_ships || [])) {
+          drawBattleshipHull(ctx, gx, gy, cell, ship, "#334155", "#ef4444");
+        }
+
+        // Cell markers
+        for (let r = 0; r < n; r++) {
+          for (let c = 0; c < n; c++) {
+            const st = p.cells[r * n + c];
+            const mx = gx + (c + 0.5) * cell;
+            const my = gy + (r + 0.5) * cell;
+            if (st === "Cleared") {
+              ctx.fillStyle = "rgba(71, 85, 105, 0.85)";
+              ctx.beginPath(); ctx.arc(mx, my, cell * 0.09, 0, Math.PI * 2); ctx.fill();
+            } else if (st === "Miss") {
+              ctx.strokeStyle = "#7dd3fc";
+              ctx.lineWidth = 2.5;
+              ctx.beginPath(); ctx.arc(mx, my, cell * 0.27, 0, Math.PI * 2); ctx.stroke();
+              ctx.fillStyle = "#e0f2fe";
+              ctx.beginPath(); ctx.arc(mx, my, cell * 0.08, 0, Math.PI * 2); ctx.fill();
+            } else if (st === "Hit") {
+              ctx.fillStyle = "rgba(234, 88, 12, 0.35)";
+              ctx.beginPath(); ctx.arc(mx, my, cell * 0.35, 0, Math.PI * 2); ctx.fill();
+              ctx.strokeStyle = "#f97316";
+              ctx.lineWidth = 3.5;
+              const d = cell * 0.23;
+              ctx.beginPath();
+              ctx.moveTo(mx - d, my - d); ctx.lineTo(mx + d, my + d);
+              ctx.moveTo(mx + d, my - d); ctx.lineTo(mx - d, my + d);
+              ctx.stroke();
+              ctx.fillStyle = "#fef08a";
+              ctx.beginPath(); ctx.arc(mx, my, cell * 0.10, 0, Math.PI * 2); ctx.fill();
+            } else if (st === "Sunk") {
+              ctx.strokeStyle = "#ef4444";
+              ctx.lineWidth = 3;
+              const d = cell * 0.19;
+              ctx.beginPath();
+              ctx.moveTo(mx - d, my - d); ctx.lineTo(mx + d, my + d);
+              ctx.moveTo(mx + d, my - d); ctx.lineTo(mx - d, my + d);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // Placement overlay
+        if (g.phase === "Placement") {
+          const cx = gx + gw / 2;
+          const cy = gy + gh / 2;
+          const ang = (g.phase_elapsed_secs || 0) * 1.8 + seat * 1.4;
+          ctx.strokeStyle = "rgba(30, 58, 95, 0.75)";
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(cx, cy, gw * 0.32, 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.arc(cx, cy, gw * 0.17, 0, Math.PI * 2); ctx.stroke();
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+          ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ang) * gw * 0.36, cy + Math.sin(ang) * gw * 0.36); ctx.stroke();
+
+          const cw = Math.min(280, gw * 0.76), ch = 88;
+          ctx.fillStyle = "rgba(9, 13, 22, 0.90)";
+          ctx.strokeStyle = p.ready ? "#22c55e" : "#fbbf24";
+          ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.roundRect(cx - cw / 2, cy - ch / 2, cw, ch, 12); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = p.ready ? "#22c55e" : "#fbbf24";
+          ctx.font = "800 20px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(p.ready ? "FLEET READY!" : "DEPLOYING...", cx, cy - 4);
+          ctx.fillStyle = "#cbd5e1";
+          ctx.font = "700 13px system-ui, sans-serif";
+          ctx.fillText(`${p.ships_placed}/${p.ships_total} SHIPS PLACED`, cx, cy + 22);
+        }
+
+        // Live aiming crosshair
+        if (g.phase === "Battle" && seat === targetSeat && g.aim_cell) {
+          const [ac, ar] = g.aim_cell;
+          const ax = gx + ac * cell;
+          const ay = gy + ar * cell;
+          const mx = ax + cell / 2;
+          const my = ay + cell / 2;
+          const pulse = 0.65 + 0.35 * Math.abs(Math.sin((g.phase_elapsed_secs || 0) * 6));
+          ctx.fillStyle = `rgba(250, 204, 21, ${0.18 * pulse})`;
+          ctx.fillRect(ax + 2, ay + 2, cell - 4, cell - 4);
+          ctx.strokeStyle = "#facc15";
+          ctx.lineWidth = 3;
+          ctx.strokeRect(ax + 2, ay + 2, cell - 4, cell - 4);
+          ctx.beginPath(); ctx.arc(mx, my, cell * 0.30, 0, Math.PI * 2); ctx.stroke();
+        }
+
+        // Fleet status bar below grid
+        let fx = gx;
+        let fy = gy + gh + 16;
+        const segW = Math.max(10, Math.floor(cell * 0.32));
+        const segH = 14;
+        for (const [len, sunk] of (p.fleet_status || [])) {
+          const sw = len * segW + 6;
+          if (fx + sw > gx + gw) {
+            fx = gx;
+            fy += 28;
+          }
+          ctx.fillStyle = sunk ? "#1e293b" : "#16324f";
+          ctx.strokeStyle = sunk ? "#ef4444" : accentFor[seat];
+          ctx.lineWidth = 2;
+          ctx.fillRect(fx, fy, sw, segH + 6);
+          ctx.strokeRect(fx, fy, sw, segH + 6);
+          for (let i = 0; i < len; i++) {
+            ctx.fillStyle = sunk ? "#7f1d1d" : accentFor[seat];
+            ctx.fillRect(fx + 4 + i * segW, fy + 4, segW - 4, segH - 2);
+          }
+          if (sunk) {
+            ctx.strokeStyle = "#ef4444";
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.moveTo(fx + 2, fy + 2);
+            ctx.lineTo(fx + sw - 2, fy + segH + 4);
+            ctx.stroke();
+          }
+          fx += sw + 8;
+        }
+      }
+
+      // Center column info
+      const midX = w / 2;
+      ctx.textAlign = "center";
+      if (g.phase === "Battle" || g.phase === "ShotResolve") {
+        ctx.fillStyle = accentFor[g.active_seat];
+        ctx.font = "800 16px system-ui, sans-serif";
+        ctx.fillText(g.active_seat === 0 ? "ATTACK ▶▶" : "◀◀ ATTACK", midX, gy + gh * 0.34);
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "700 14px system-ui, sans-serif";
+        ctx.fillText(g.players[g.active_seat].name, midX, gy + gh * 0.34 + 24);
+      }
+
+      let by = gy + gh * 0.56;
+      ctx.font = "700 12px system-ui, sans-serif";
+      if (g.no_touching) {
+        ctx.fillStyle = "#131c31"; ctx.strokeStyle = "#334155"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.roundRect(midX - 56, by, 112, 26, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = "#94a3b8"; ctx.fillText("NO TOUCH", midX, by + 17);
+        by += 34;
+      }
+      if (g.bonus_shot) {
+        ctx.fillStyle = "#131c31"; ctx.strokeStyle = "#334155"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.roundRect(midX - 56, by, 112, 26, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = "#fbbf24"; ctx.fillText("BONUS HIT", midX, by + 17);
+        by += 38;
+      }
+      ctx.fillStyle = "#64748b"; ctx.fillText("SHOTS / HITS", midX, by + 16);
+      ctx.fillStyle = "#22d3ee"; ctx.fillText(`P1: ${g.players[0].shots_fired}/${g.players[0].hits_landed}`, midX, by + 36);
+      ctx.fillStyle = "#f43f5e"; ctx.fillText(`P2: ${g.players[1].shots_fired}/${g.players[1].hits_landed}`, midX, by + 56);
+
+      // Animated cannon shell + splash/explosion during ShotResolve
+      if (g.phase === "ShotResolve" && g.last_shot) {
+        const ev = g.last_shot;
+        const sx = gxFor[ev.shooter_seat] + gw / 2;
+        const sy = gy + gh / 2;
+        const tx = gxFor[ev.target_seat] + (ev.col + 0.5) * cell;
+        const ty = gy + (ev.row + 0.5) * cell;
+        const impactT = 0.40;
+        if (ev.anim_progress < impactT) {
+          const u = Math.max(0, Math.min(1, ev.anim_progress / impactT));
+          const px = sx + (tx - sx) * u;
+          const py = sy + (ty - sy) * u - 110 * 4 * u * (1 - u);
+          const tu = Math.max(0, u - 0.14);
+          const qx = sx + (tx - sx) * tu;
+          const qy = sy + (ty - sy) * tu - 110 * 4 * tu * (1 - tu);
+          ctx.strokeStyle = "rgba(251, 146, 60, 0.85)";
+          ctx.lineWidth = 6;
+          ctx.lineCap = "round";
+          ctx.beginPath(); ctx.moveTo(qx, qy); ctx.lineTo(px, py); ctx.stroke();
+          ctx.fillStyle = "#fef08a";
+          ctx.beginPath(); ctx.arc(px, py, 7, 0, Math.PI * 2); ctx.fill();
+        } else {
+          const v = Math.max(0, Math.min(1, (ev.anim_progress - impactT) / (1 - impactT)));
+          const fade = 1 - v;
+          const isMiss = ev.outcome === "Miss";
+          const isSunk = typeof ev.outcome === "object" && ev.outcome.Sunk;
+          if (isMiss) {
+            ctx.strokeStyle = `rgba(125, 211, 252, ${fade})`;
+            ctx.lineWidth = 4;
+            ctx.beginPath(); ctx.arc(tx, ty, 8 + v * 34, 0, Math.PI * 2); ctx.stroke();
+          } else {
+            ctx.strokeStyle = isSunk ? `rgba(239, 68, 68, ${fade})` : `rgba(249, 115, 22, ${fade})`;
+            ctx.lineWidth = isSunk ? 6 : 5;
+            ctx.beginPath(); ctx.arc(tx, ty, 12 + v * (isSunk ? 58 : 38), 0, Math.PI * 2); ctx.stroke();
+            ctx.fillStyle = `rgba(254, 240, 138, ${fade * 0.9})`;
+            ctx.beginPath(); ctx.arc(tx, ty, (isSunk ? 26 : 18) * fade, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
     }
   </script>
 </body>

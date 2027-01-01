@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Wire protocol version checked during WebSocket handshake.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -41,6 +41,7 @@ pub enum Side {
 pub enum GameId {
     AirHockey,
     TopDownRacer,
+    Battleship,
 }
 
 impl GameId {
@@ -48,6 +49,7 @@ impl GameId {
         match self {
             GameId::AirHockey => "Air Hockey",
             GameId::TopDownRacer => "Top-Down Racer",
+            GameId::Battleship => "Battleship",
         }
     }
 }
@@ -228,7 +230,11 @@ pub enum TouchLayoutSpec {
         car_color: CarColor,
         time_trial: bool,
     },
-    /// Reserved for future turn-based grid games (Connect Four, Battleship).
+    BattleshipPad {
+        seat: u8,
+        grid_size: u8,
+    },
+    /// Reserved for future turn-based grid games (Connect Four).
     GridTap {
         cols: u8,
         rows: u8,
@@ -275,10 +281,44 @@ pub struct GridTapInput {
     pub row: u8,
 }
 
+pub const BATTLESHIP_GRID_SIZE: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShipOrientation {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattleshipInput {
+    PlaceShip {
+        ship_index: u8,
+        col: u8,
+        row: u8,
+        orientation: ShipOrientation,
+    },
+    RemoveShip {
+        ship_index: u8,
+    },
+    AutoPlace,
+    ClearFleet,
+    ConfirmReady,
+    CancelReady,
+    AimCell {
+        col: u8,
+        row: u8,
+    },
+    Fire {
+        col: u8,
+        row: u8,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum GameInput {
     AirHockey(AirHockeyInput),
     TopDownRacer(TopDownRacerInput),
+    Battleship(BattleshipInput),
     GridTap(GridTapInput),
 }
 
@@ -396,16 +436,129 @@ pub struct TopDownRacerHudState {
     pub cars: Vec<RacerCarHudRow>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicCell {
+    /// Fog of war water (may contain an unhit ship).
+    Unknown,
+    /// Shot that landed in open water.
+    Miss,
+    /// Auto-cleared water around a sunk ship when `no_touching` is enabled.
+    Cleared,
+    /// Confirmed hit on an afloat ship.
+    Hit,
+    /// Part of a fully sunk ship.
+    Sunk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacedShip {
+    pub id: u8,
+    pub length: u8,
+    pub col: u8,
+    pub row: u8,
+    pub orientation: ShipOrientation,
+    pub hits: u8,
+    pub sunk: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BattleshipPhase {
+    Placement,
+    ReadyBanner,
+    Battle,
+    ShotResolve,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShotOutcome {
+    Miss,
+    Hit,
+    Sunk { ship_length: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BattleshipShotEvent {
+    pub shooter_seat: u8,
+    pub target_seat: u8,
+    pub col: u8,
+    pub row: u8,
+    pub outcome: ShotOutcome,
+    /// `0.0..=1.0` animation progress (`0.0..0.40` shell flight, `0.40..1.0` splash/explosion).
+    pub anim_progress: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BattleshipPublicPlayer {
+    pub name: String,
+    pub is_ai: bool,
+    pub ready: bool,
+    pub ships_placed: u8,
+    pub ships_total: u8,
+    pub ships_remaining: u8,
+    pub shots_fired: u16,
+    pub hits_landed: u16,
+    pub cells: Vec<PublicCell>,
+    pub sunk_ships: Vec<PlacedShip>,
+    /// Always empty during play; populated with all ships only when `phase == Finished`.
+    pub revealed_ships: Vec<PlacedShip>,
+    /// `(ship_length, is_sunk)` summary for the TV fleet status strip.
+    pub fleet_status: Vec<(u8, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BattleshipRenderState {
+    pub phase: BattleshipPhase,
+    pub grid_size: u8,
+    pub no_touching: bool,
+    pub bonus_shot: bool,
+    pub vs_ai: bool,
+    pub active_seat: u8,
+    pub turn_number: u16,
+    pub phase_elapsed_secs: f32,
+    pub players: [BattleshipPublicPlayer; 2],
+    pub aim_cell: Option<(u8, u8)>,
+    pub last_shot: Option<BattleshipShotEvent>,
+    pub status_banner: String,
+    pub winner_seat: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BattleshipHudState {
+    pub my_seat: u8,
+    pub phase: BattleshipPhase,
+    pub grid_size: u8,
+    pub no_touching: bool,
+    pub bonus_shot: bool,
+    pub my_name: String,
+    pub opponent_name: String,
+    pub my_ready: bool,
+    pub opponent_ready: bool,
+    pub is_my_turn: bool,
+    pub fleet_spec: Vec<u8>,
+    pub my_ships: Vec<Option<PlacedShip>>,
+    pub my_board_shots: Vec<PublicCell>,
+    pub enemy_board: Vec<PublicCell>,
+    pub enemy_sunk_ships: Vec<PlacedShip>,
+    pub my_ships_remaining: u8,
+    pub enemy_ships_remaining: u8,
+    pub aim_cell: Option<(u8, u8)>,
+    pub status_text: String,
+    pub feedback_notice: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GameHudSnapshot {
     AirHockey(AirHockeyHudState),
     TopDownRacer(TopDownRacerHudState),
+    Battleship(Box<BattleshipHudState>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GameRenderSnapshot {
     AirHockey(AirHockeyRenderState),
     TopDownRacer(TopDownRacerRenderState),
+    Battleship(Box<BattleshipRenderState>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,6 +675,32 @@ mod tests {
         );
         let decoded: ClientMessage = decode(&bytes).expect("decode should succeed");
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn battleship_input_roundtrip_and_compact_size() {
+        let msg = ClientMessage::GameInput(GameInput::Battleship(BattleshipInput::PlaceShip {
+            ship_index: 2,
+            col: 4,
+            row: 7,
+            orientation: ShipOrientation::Vertical,
+        }));
+        let bytes = encode(&msg).expect("encode should succeed");
+        assert!(
+            bytes.len() <= 20,
+            "expected compact binary payload <= 20 bytes, got {} bytes",
+            bytes.len()
+        );
+        let decoded: ClientMessage = decode(&bytes).expect("decode should succeed");
+        assert_eq!(msg, decoded);
+
+        let fire_msg = ClientMessage::GameInput(GameInput::Battleship(BattleshipInput::Fire {
+            col: 9,
+            row: 0,
+        }));
+        let fire_bytes = encode(&fire_msg).expect("encode fire should succeed");
+        assert!(fire_bytes.len() <= 16);
+        assert_eq!(fire_msg, decode::<ClientMessage>(&fire_bytes).unwrap());
     }
 
     #[test]

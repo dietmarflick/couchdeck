@@ -555,4 +555,50 @@ mod tests {
         let slots = lobby.start_game(host.player_id).unwrap();
         assert_eq!(slots.len(), 3);
     }
+
+    #[test]
+    fn battleship_supports_1_to_2_players_and_ruleset_options() {
+        use crate::games::battleship::{OPT_BONUS_SHOT, OPT_FLEET_PRESET, OPT_NO_TOUCHING};
+
+        let mut lobby = LobbyState::with_tokens("HOST", "JOIN");
+        let host = lobby.connect("HOST", None).unwrap();
+        lobby.set_name(host.player_id, "Dietmar").unwrap();
+        lobby
+            .select_game(host.player_id, GameId::Battleship)
+            .unwrap();
+
+        // 1P vs Admiral Bot is immediately startable
+        assert!(lobby.snapshot().can_start);
+
+        // Configure German 10-ship preset, no_touching, bonus_shot
+        lobby
+            .set_option(
+                host.player_id,
+                OPT_FLEET_PRESET.into(),
+                GameOptionValue::Choice(1),
+            )
+            .unwrap();
+        lobby
+            .set_option(
+                host.player_id,
+                OPT_NO_TOUCHING.into(),
+                GameOptionValue::Bool(true),
+            )
+            .unwrap();
+        lobby
+            .set_option(
+                host.player_id,
+                OPT_BONUS_SHOT.into(),
+                GameOptionValue::Bool(false),
+            )
+            .unwrap();
+
+        // 2nd player can join, 3rd player is rejected (max_players == 2)
+        let p2 = lobby.connect("JOIN", None).unwrap();
+        lobby.set_name(p2.player_id, "Alex").unwrap();
+        assert!(lobby.connect("JOIN", None).is_err());
+
+        let slots = lobby.start_game(host.player_id).unwrap();
+        assert_eq!(slots.len(), 2);
+    }
 }

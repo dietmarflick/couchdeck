@@ -13,8 +13,9 @@ use protocol::tracks::{
     build_track, point_frame, TrackDefinition, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W,
 };
 use protocol::{
-    AirHockeyRenderState, GameId, GameOptionValue, GameRenderSnapshot, LobbyPhase, ObstacleShape,
-    PlayerRole, RacePhase, TopDownRacerRenderState, TvViewSnapshot,
+    AirHockeyRenderState, BattleshipPhase, BattleshipRenderState, GameId, GameOptionValue,
+    GameRenderSnapshot, LobbyPhase, ObstacleShape, PlacedShip, PlayerRole, PublicCell, RacePhase,
+    ShipOrientation, ShotOutcome, TopDownRacerRenderState, TvViewSnapshot,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -181,6 +182,9 @@ pub fn render_scene_with_cache(
                 };
                 render_top_down_racer(canvas, &state, track_cache);
             }
+            Some(GameRenderSnapshot::Battleship(bs)) => {
+                render_battleship(canvas, bs);
+            }
             None => render_lobby(canvas, &scene.curr),
         },
         LobbyPhase::PostGame => render_post_game(canvas, &scene.curr),
@@ -293,6 +297,8 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
 
     if let Some(reason) = &snap.lobby.start_block_reason {
         canvas.draw_text(reason, 645, 610, 2, 0x00F9_7316);
+    } else if snap.lobby.selected_game == GameId::Battleship && snap.lobby.players.len() == 1 {
+        canvas.draw_text("READY! HOST CAN START VS. AI.", 645, 610, 2, 0x0022_C55E);
     } else {
         canvas.draw_text("READY! HOST CAN START.", 645, 610, 2, 0x0022_C55E);
     }
@@ -764,6 +770,448 @@ fn render_top_down_racer(
     }
 }
 
+fn draw_battleship_hull(
+    canvas: &mut Canvas,
+    origin: (i32, i32),
+    cell: i32,
+    ship: PlacedShip,
+    fill_rgb: u32,
+    rim_rgb: u32,
+    alpha: f32,
+) {
+    let (gx, gy) = origin;
+    let cf = cell as f32;
+    let ax = gx as f32 + (ship.col as f32 + 0.5) * cf;
+    let ay = gy as f32 + (ship.row as f32 + 0.5) * cf;
+    let (bx, by) = match ship.orientation {
+        ShipOrientation::Horizontal => (
+            gx as f32 + ((ship.col + ship.length - 1) as f32 + 0.5) * cf,
+            ay,
+        ),
+        ShipOrientation::Vertical => (
+            ax,
+            gy as f32 + ((ship.row + ship.length - 1) as f32 + 0.5) * cf,
+        ),
+    };
+    let radius = cf * 0.34;
+    canvas.fill_capsule(ax, ay, bx, by, radius + 2.5, rim_rgb, alpha);
+    canvas.fill_capsule(ax, ay, bx, by, radius, fill_rgb, alpha);
+}
+
+fn render_battleship(canvas: &mut Canvas, state: &BattleshipRenderState) {
+    canvas.clear(0x0007_1326);
+
+    // Top HUD bar (72px tall)
+    canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
+    canvas.fill_rect(0, 70, LOGICAL_W as i32, 2, 0x001E_293B, 1.0);
+
+    let p0 = &state.players[0];
+    let p1 = &state.players[1];
+
+    // Left player header (Cyan)
+    let p0_short: String = p0.name.chars().take(12).collect();
+    canvas.draw_text(&p0_short, 28, 12, 3, 0x0022_D3EE);
+    canvas.draw_text(
+        &format!("SHIPS: {}/{}", p0.ships_remaining, p0.ships_total),
+        28,
+        44,
+        2,
+        0x0094_A3B8,
+    );
+
+    // Right player header (Coral/Rose)
+    let p1_short: String = p1.name.chars().take(12).collect();
+    let p1_w = (p1_short.chars().count() as i32) * 18;
+    canvas.draw_text(
+        &p1_short,
+        (LOGICAL_W as i32 - 28 - p1_w).max(900),
+        12,
+        3,
+        0x00F4_3F5E,
+    );
+    let p1_sub = format!("SHIPS: {}/{}", p1.ships_remaining, p1.ships_total);
+    let p1_sub_w = (p1_sub.chars().count() as i32) * 12;
+    canvas.draw_text(
+        &p1_sub,
+        (LOGICAL_W as i32 - 28 - p1_sub_w).max(900),
+        44,
+        2,
+        0x0094_A3B8,
+    );
+
+    // Center banner
+    let banner_col = match state.phase {
+        BattleshipPhase::Finished => 0x0022_C55E,
+        BattleshipPhase::ShotResolve => 0x00FB_923C,
+        BattleshipPhase::ReadyBanner => 0x0038_BDF8,
+        _ => 0x00FB_BF24,
+    };
+    canvas.draw_text_centered(
+        &state.status_banner,
+        (LOGICAL_W / 2) as i32,
+        14,
+        3,
+        banner_col,
+    );
+    let sub_banner = match state.phase {
+        BattleshipPhase::Placement => {
+            if state.vs_ai {
+                "1P VS ADMIRAL BOT".to_string()
+            } else {
+                "PRIVATE PHONE DEPLOYMENT".to_string()
+            }
+        }
+        BattleshipPhase::Finished => "REVEALING SURVIVING FLEETS".to_string(),
+        _ => format!("TURN {}", state.turn_number.max(1)),
+    };
+    canvas.draw_text_centered(&sub_banner, (LOGICAL_W / 2) as i32, 46, 2, 0x0094_A3B8);
+
+    // Side-by-side 10x10 ocean grids
+    let grid_n = state.grid_size.max(1) as i32;
+    let cell = 44;
+    let gw = grid_n * cell; // 440
+    let gh = grid_n * cell; // 440
+    let gy = 122;
+    let gx_for = [86_i32, 754_i32];
+    let accent_for = [0x0022_D3EE_u32, 0x00F4_3F5E_u32];
+    let target_seat = (1 - state.active_seat) as usize;
+
+    for seat in 0..2 {
+        let gx = gx_for[seat];
+        let p = &state.players[seat];
+        let is_under_attack = matches!(
+            state.phase,
+            BattleshipPhase::Battle | BattleshipPhase::ShotResolve
+        ) && seat == target_seat;
+
+        // Board label
+        let title = format!("{}'S WATERS", p.name.chars().take(12).collect::<String>());
+        canvas.draw_text_centered(&title, gx + gw / 2, 78, 2, accent_for[seat]);
+
+        // Column headers A..J
+        for c in 0..grid_n {
+            let letter = ((b'A' + c as u8) as char).to_string();
+            canvas.draw_text_centered(&letter, gx + c * cell + cell / 2, 100, 2, 0x0064_748B);
+        }
+        // Row headers 1..10
+        for r in 0..grid_n {
+            let num = format!("{}", r + 1);
+            let nx = if r == 9 { gx - 30 } else { gx - 20 };
+            canvas.draw_text(&num, nx, gy + r * cell + 14, 2, 0x0064_748B);
+        }
+
+        // Outer glowing frame if this board is the current target
+        if is_under_attack {
+            let attacker_col = accent_for[1 - seat];
+            canvas.stroke_rect(gx - 5, gy - 5, gw + 10, gh + 10, 4, attacker_col);
+        } else {
+            canvas.stroke_rect(gx - 3, gy - 3, gw + 6, gh + 6, 3, 0x001E_3A5F);
+        }
+
+        // Ocean cells
+        for r in 0..grid_n {
+            for c in 0..grid_n {
+                let cx0 = gx + c * cell;
+                let cy0 = gy + r * cell;
+                let bg = if (r + c) % 2 == 0 {
+                    0x000B_203A
+                } else {
+                    0x000E_2645
+                };
+                canvas.fill_rect(cx0, cy0, cell - 1, cell - 1, bg, 1.0);
+            }
+        }
+
+        // Reveal surviving hidden ships ONLY when Finished
+        if state.phase == BattleshipPhase::Finished {
+            for &ship in &p.revealed_ships {
+                if !ship.sunk {
+                    draw_battleship_hull(
+                        canvas,
+                        (gx, gy),
+                        cell,
+                        ship,
+                        0x000F_766E,
+                        0x005E_EAD4,
+                        0.88,
+                    );
+                }
+            }
+        }
+
+        // Draw sunk ships as steel-dark hulls underneath hit markers
+        for &ship in &p.sunk_ships {
+            draw_battleship_hull(canvas, (gx, gy), cell, ship, 0x0033_4155, 0x00EF_4444, 0.95);
+        }
+
+        // Cell markers (Miss, Cleared, Hit, Sunk flame)
+        for r in 0..grid_n {
+            for c in 0..grid_n {
+                let idx = (r * grid_n + c) as usize;
+                let cell_state = p.cells.get(idx).copied().unwrap_or(PublicCell::Unknown);
+                let mx = gx as f32 + (c as f32 + 0.5) * cell as f32;
+                let my = gy as f32 + (r as f32 + 0.5) * cell as f32;
+
+                match cell_state {
+                    PublicCell::Unknown => {}
+                    PublicCell::Cleared => {
+                        canvas.fill_circle(mx, my, 3.5, 0x0047_5569, 0.85);
+                    }
+                    PublicCell::Miss => {
+                        canvas.stroke_circle(mx, my, 12.0, 2.8, 0x007D_D3FC, 0.92);
+                        canvas.fill_circle(mx, my, 3.5, 0x00E0_F2FE, 0.95);
+                    }
+                    PublicCell::Hit => {
+                        canvas.fill_circle(mx, my, 15.0, 0x00EA_580C, 0.35);
+                        canvas.draw_line(
+                            mx - 10.0,
+                            my - 10.0,
+                            mx + 10.0,
+                            my + 10.0,
+                            4.0,
+                            0x00F9_7316,
+                            1.0,
+                        );
+                        canvas.draw_line(
+                            mx + 10.0,
+                            my - 10.0,
+                            mx - 10.0,
+                            my + 10.0,
+                            4.0,
+                            0x00F9_7316,
+                            1.0,
+                        );
+                        canvas.fill_circle(mx, my, 4.5, 0x00FE_F08A, 1.0);
+                    }
+                    PublicCell::Sunk => {
+                        canvas.draw_line(
+                            mx - 8.0,
+                            my - 8.0,
+                            mx + 8.0,
+                            my + 8.0,
+                            3.2,
+                            0x00EF_4444,
+                            1.0,
+                        );
+                        canvas.draw_line(
+                            mx + 8.0,
+                            my - 8.0,
+                            mx - 8.0,
+                            my + 8.0,
+                            3.2,
+                            0x00EF_4444,
+                            1.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Placement overlay card (never reveals any ship locations)
+        if state.phase == BattleshipPhase::Placement {
+            let cx = gx as f32 + gw as f32 * 0.5;
+            let cy = gy as f32 + gh as f32 * 0.5;
+            // Subtle rotating sonar sweep
+            let sweep_angle = state.phase_elapsed_secs * 1.8 + (seat as f32 * 1.4);
+            let (s, c) = sweep_angle.sin_cos();
+            canvas.stroke_circle(cx, cy, 130.0, 2.0, 0x001E_3A5F, 0.75);
+            canvas.stroke_circle(cx, cy, 70.0, 2.0, 0x001E_3A5F, 0.75);
+            canvas.draw_line(
+                cx,
+                cy,
+                cx + c * 145.0,
+                cy + s * 145.0,
+                3.0,
+                0x0038_BDF8,
+                0.55,
+            );
+
+            let card_w = 300;
+            let card_h = 96;
+            let bx = gx + (gw - card_w) / 2;
+            let by = gy + (gh - card_h) / 2;
+            canvas.fill_rect(bx, by, card_w, card_h, 0x0009_0D16, 0.90);
+            let border = if p.ready { 0x0022_C55E } else { 0x00FB_BF24 };
+            canvas.stroke_rect(bx, by, card_w, card_h, 3, border);
+            let status = if p.ready {
+                "FLEET READY!"
+            } else {
+                "DEPLOYING..."
+            };
+            canvas.draw_text_centered(status, gx + gw / 2, by + 20, 3, border);
+            let sub = format!("{}/{} SHIPS PLACED", p.ships_placed, p.ships_total);
+            canvas.draw_text_centered(&sub, gx + gw / 2, by + 58, 2, 0x00CB_D5E1);
+        }
+
+        // Live aiming crosshair on target board during Battle
+        if state.phase == BattleshipPhase::Battle && seat == target_seat {
+            if let Some((ac, ar)) = state.aim_cell {
+                let ax0 = gx + (ac as i32) * cell;
+                let ay0 = gy + (ar as i32) * cell;
+                let mx = ax0 as f32 + cell as f32 * 0.5;
+                let my = ay0 as f32 + cell as f32 * 0.5;
+                let pulse = 0.65 + 0.35 * (state.phase_elapsed_secs * 6.0).sin().abs();
+                canvas.fill_rect(
+                    ax0 + 2,
+                    ay0 + 2,
+                    cell - 5,
+                    cell - 5,
+                    0x00FA_CC15,
+                    0.16 * pulse,
+                );
+                canvas.stroke_rect(ax0 + 2, ay0 + 2, cell - 5, cell - 5, 3, 0x00FA_CC15);
+                canvas.stroke_circle(mx, my, 13.0, 2.5, 0x00FA_CC15, pulse);
+            }
+        }
+
+        // Fleet status bar below each grid (y = 582..690)
+        let mut fx = gx;
+        let mut fy = 584;
+        let seg_w = 14;
+        let seg_h = 16;
+        for &(len, sunk) in &p.fleet_status {
+            let ship_w = (len as i32) * seg_w + 6;
+            if fx + ship_w > gx + gw {
+                fx = gx;
+                fy += 30;
+            }
+            let (fill, rim) = if sunk {
+                (0x001E_293B, 0x00EF_4444)
+            } else {
+                (0x0016_324F, accent_for[seat])
+            };
+            canvas.fill_rect(fx, fy, ship_w, seg_h + 6, fill, 1.0);
+            canvas.stroke_rect(fx, fy, ship_w, seg_h + 6, 2, rim);
+            for s_i in 0..(len as i32) {
+                let bx = fx + 4 + s_i * seg_w;
+                let dot_col = if sunk { 0x007F_1D1D } else { accent_for[seat] };
+                canvas.fill_rect(bx, fy + 4, seg_w - 4, seg_h - 2, dot_col, 0.9);
+            }
+            if sunk {
+                canvas.draw_line(
+                    fx as f32 + 2.0,
+                    fy as f32 + 2.0,
+                    (fx + ship_w - 2) as f32,
+                    (fy + seg_h + 4) as f32,
+                    2.5,
+                    0x00EF_4444,
+                    0.95,
+                );
+            }
+            fx += ship_w + 10;
+        }
+    }
+
+    // Center tactical column (x = 540..740)
+    let mid_x = (LOGICAL_W / 2) as i32;
+    if matches!(
+        state.phase,
+        BattleshipPhase::Battle | BattleshipPhase::ShotResolve
+    ) {
+        let atk_col = accent_for[state.active_seat as usize];
+        let arrow = if state.active_seat == 0 {
+            "ATTACK >>>"
+        } else {
+            "<<< ATTACK"
+        };
+        canvas.draw_text_centered(arrow, mid_x, 260, 2, atk_col);
+        let turn_name: String = state.players[state.active_seat as usize]
+            .name
+            .chars()
+            .take(10)
+            .collect();
+        canvas.draw_text_centered(&turn_name, mid_x, 294, 2, 0x00F8_FAFC);
+    } else if state.phase == BattleshipPhase::ReadyBanner {
+        canvas.draw_text_centered("ENGAGE!", mid_x, 280, 3, 0x0038_BDF8);
+    }
+
+    // Rules badges in center column
+    let mut badge_y = 370;
+    if state.no_touching {
+        canvas.fill_rect(mid_x - 74, badge_y, 148, 28, 0x0013_1C31, 1.0);
+        canvas.stroke_rect(mid_x - 74, badge_y, 148, 28, 2, 0x0033_4155);
+        canvas.draw_text_centered("NO TOUCH", mid_x, badge_y + 7, 2, 0x0094_A3B8);
+        badge_y += 38;
+    }
+    if state.bonus_shot {
+        canvas.fill_rect(mid_x - 74, badge_y, 148, 28, 0x0013_1C31, 1.0);
+        canvas.stroke_rect(mid_x - 74, badge_y, 148, 28, 2, 0x0033_4155);
+        canvas.draw_text_centered("BONUS HIT", mid_x, badge_y + 7, 2, 0x00FB_BF24);
+    }
+
+    // Accuracy / shot stats
+    canvas.draw_text_centered("SHOTS / HITS", mid_x, 476, 2, 0x0064_748B);
+    canvas.draw_text_centered(
+        &format!("P1: {}/{}", p0.shots_fired, p0.hits_landed),
+        mid_x,
+        504,
+        2,
+        0x0022_D3EE,
+    );
+    canvas.draw_text_centered(
+        &format!("P2: {}/{}", p1.shots_fired, p1.hits_landed),
+        mid_x,
+        530,
+        2,
+        0x00F4_3F5E,
+    );
+
+    // Animated cannon shell flight + splash/explosion during ShotResolve
+    if state.phase == BattleshipPhase::ShotResolve {
+        if let Some(ev) = &state.last_shot {
+            let sx = gx_for[ev.shooter_seat as usize] as f32 + gw as f32 * 0.5;
+            let sy = gy as f32 + gh as f32 * 0.5;
+            let tx = gx_for[ev.target_seat as usize] as f32 + (ev.col as f32 + 0.5) * cell as f32;
+            let ty = gy as f32 + (ev.row as f32 + 0.5) * cell as f32;
+            let impact_t = 0.40_f32;
+
+            if ev.anim_progress < impact_t {
+                let u = (ev.anim_progress / impact_t).clamp(0.0, 1.0);
+                let px = sx + (tx - sx) * u;
+                let py = sy + (ty - sy) * u - 115.0 * 4.0 * u * (1.0 - u);
+
+                let tail_u = (u - 0.14).max(0.0);
+                let qx = sx + (tx - sx) * tail_u;
+                let qy = sy + (ty - sy) * tail_u - 115.0 * 4.0 * tail_u * (1.0 - tail_u);
+
+                canvas.draw_line(qx, qy, px, py, 6.0, 0x00FB_923C, 0.75);
+                canvas.fill_circle(px, py, 7.5, 0x00FE_F08A, 1.0);
+                canvas.stroke_circle(tx, ty, 16.0 * (1.0 - u * 0.4), 2.5, 0x00FA_CC15, 0.75);
+            } else {
+                let v = ((ev.anim_progress - impact_t) / (1.0 - impact_t)).clamp(0.0, 1.0);
+                let fade = 1.0 - v;
+                match ev.outcome {
+                    ShotOutcome::Miss => {
+                        canvas.stroke_circle(tx, ty, 8.0 + v * 34.0, 4.0, 0x007D_D3FC, fade);
+                        canvas.fill_circle(tx, ty, 12.0 * fade, 0x00E0_F2FE, fade * 0.8);
+                    }
+                    ShotOutcome::Hit => {
+                        canvas.stroke_circle(tx, ty, 10.0 + v * 38.0, 5.0, 0x00F9_7316, fade);
+                        canvas.fill_circle(tx, ty, 20.0 * fade, 0x00FE_F08A, fade * 0.9);
+                    }
+                    ShotOutcome::Sunk { .. } => {
+                        canvas.stroke_circle(tx, ty, 14.0 + v * 58.0, 6.0, 0x00EF_4444, fade);
+                        canvas.stroke_circle(tx, ty, 8.0 + v * 36.0, 4.0, 0x00FB_BF24, fade);
+                        canvas.fill_circle(tx, ty, 28.0 * fade, 0x00FE_F08A, fade * 0.95);
+                    }
+                }
+            }
+        }
+    }
+
+    // Victory overlay banner during Finished reveal
+    if state.phase == BattleshipPhase::Finished {
+        let bw = 540;
+        let bh = 90;
+        let bx = (LOGICAL_W as i32 - bw) / 2;
+        let by = 602;
+        canvas.fill_rect(bx, by, bw, bh, 0x0009_0D16, 0.92);
+        canvas.stroke_rect(bx, by, bw, bh, 3, 0x0022_C55E);
+        canvas.draw_text_centered(&state.status_banner, mid_x, by + 18, 4, 0x00FB_BF24);
+        canvas.draw_text_centered("ALL ENEMY SHIPS SUNK!", mid_x, by + 58, 2, 0x0022_C55E);
+    }
+}
+
 fn render_post_game(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     canvas.draw_text_centered(
         "MATCH COMPLETE",
@@ -1013,6 +1461,63 @@ mod tests {
                 .pixels
                 .contains(&protocol::CarColor::Yellow.rgb_u32()),
             "expected yellow car pixels in Top-Down Racer frame"
+        );
+    }
+
+    #[test]
+    fn tv_renderer_renders_battleship_placement_battle_and_reveal_headless() {
+        let mut game = crate::games::battleship::BattleshipGame::with_seed(11);
+        let slots = vec![PlayerSlot {
+            id: PlayerId(1),
+            name: "Dietmar".into(),
+            seat: 0,
+            car_color: protocol::CarColor::Cyan,
+        }];
+        game.start(&slots, &GameRegistry::default_options(GameId::Battleship))
+            .unwrap();
+
+        let lobby = LobbyState::with_tokens("HOSTTEST", "JOINTEST");
+        let mut scene = TvSceneBuffer {
+            prev_game: None,
+            curr: TvViewSnapshot {
+                engine_running: true,
+                lobby: lobby.snapshot(),
+                qr_url: None,
+                qr_caption: None,
+                game: Some(game.render_snapshot()),
+                outcome: None,
+            },
+            updated_at: Instant::now(),
+            sim_dt_secs: 1.0 / 120.0,
+        };
+        scene.curr.lobby.phase = LobbyPhase::Playing;
+
+        let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+        render_scene(&mut canvas, &scene, 0.5);
+        assert!(
+            canvas.pixels.contains(&0x000B_203A),
+            "expected ocean tile pixels in Battleship placement frame"
+        );
+
+        // Auto-place, ready up, advance into Battle, aim, and render
+        game.handle_input(
+            PlayerId(1),
+            protocol::GameInput::Battleship(protocol::BattleshipInput::AutoPlace),
+        );
+        game.handle_input(
+            PlayerId(1),
+            protocol::GameInput::Battleship(protocol::BattleshipInput::ConfirmReady),
+        );
+        game.tick(2.0);
+        game.handle_input(
+            PlayerId(1),
+            protocol::GameInput::Battleship(protocol::BattleshipInput::AimCell { col: 3, row: 4 }),
+        );
+        scene.curr.game = Some(game.render_snapshot());
+        render_scene(&mut canvas, &scene, 0.5);
+        assert!(
+            canvas.pixels.contains(&0x00FA_CC15),
+            "expected aiming reticle yellow pixels in Battleship battle frame"
         );
     }
 }
