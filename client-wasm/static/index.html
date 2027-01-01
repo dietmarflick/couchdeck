@@ -40,6 +40,22 @@
       }
     };
 
+    window.__couchdeckLockLandscape = async () => {
+      try {
+        if (screen.orientation && screen.orientation.lock) {
+          await screen.orientation.lock("landscape");
+        }
+      } catch (_) {}
+    };
+
+    window.__couchdeckUnlockOrientation = () => {
+      try {
+        if (screen.orientation && screen.orientation.unlock) {
+          screen.orientation.unlock();
+        }
+      } catch (_) {}
+    };
+
     try {
       const mod = await import("/pkg/couchdeck_client.js");
       await mod.default();

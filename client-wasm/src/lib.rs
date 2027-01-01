@@ -1,8 +1,9 @@
 use js_sys::{ArrayBuffer, Function, Reflect, Uint8Array};
+use protocol::tracks::{build_track, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W};
 use protocol::{
-    decode, encode, AirHockeyHudState, AirHockeyInput, ClientMessage, GameHudSnapshot, GameInput,
+    decode, encode, AirHockeyInput, CarColor, ClientMessage, GameHudSnapshot, GameId, GameInput,
     GameOptionKind, GameOptionValue, LobbyPhase, LobbySnapshot, MatchOutcome, PlayerId, PlayerRole,
-    ServerMessage, Side, TouchLayoutSpec, PROTOCOL_VERSION,
+    RacePhase, ServerMessage, Side, TopDownRacerInput, TouchLayoutSpec, PROTOCOL_VERSION,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,7 +22,7 @@ struct ControllerState {
     needs_name: bool,
     layout: TouchLayoutSpec,
     lobby: Option<LobbySnapshot>,
-    hud: Option<AirHockeyHudState>,
+    hud: Option<GameHudSnapshot>,
     hud_hint: String,
     outcome: Option<MatchOutcome>,
     error_banner: Option<String>,
@@ -31,6 +32,12 @@ struct ControllerState {
     touch_y: f32,
     touching: bool,
     dirty_touch: bool,
+    // Top-Down Racer independent multi-touch state
+    throttle_pointer_id: Option<i32>,
+    steer_pointer_id: Option<i32>,
+    racer_throttle: f32,
+    racer_steer: f32,
+    dirty_racer: bool,
     input_seq: u32,
     raf_running: bool,
 }
@@ -47,6 +54,19 @@ impl ControllerState {
 
     fn is_host(&self) -> bool {
         self.role == Some(PlayerRole::Host)
+    }
+
+    fn flush_racer_input(&mut self) {
+        if self.ws.buffered_amount() == 0 {
+            self.input_seq = self.input_seq.wrapping_add(1);
+            let input = TopDownRacerInput {
+                seq: self.input_seq,
+                throttle: self.racer_throttle,
+                steer: self.racer_steer,
+            };
+            self.send(&ClientMessage::GameInput(GameInput::TopDownRacer(input)));
+            self.dirty_racer = false;
+        }
     }
 }
 
@@ -86,6 +106,11 @@ pub fn start() -> Result<(), JsValue> {
         touch_y: 0.5,
         touching: false,
         dirty_touch: false,
+        throttle_pointer_id: None,
+        steer_pointer_id: None,
+        racer_throttle: 0.0,
+        racer_steer: 0.0,
+        dirty_racer: false,
         input_seq: 0,
         raf_running: false,
     }));
@@ -170,6 +195,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
             ServerMessage::LobbyUpdate(lobby) => {
                 if lobby.phase != LobbyPhase::Playing {
                     st.layout = TouchLayoutSpec::LobbyOnly;
+                    st.hud = None;
                 }
                 if let Some(pid) = st.player_id {
                     if let Some(me) = lobby.players.iter().find(|p| p.id == pid) {
@@ -184,10 +210,16 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
             } => {
                 st.layout = layout;
                 st.hud_hint = hud_hint;
+                st.hud = None;
                 st.outcome = None;
                 st.error_banner = None;
+                st.throttle_pointer_id = None;
+                st.steer_pointer_id = None;
+                st.racer_throttle = 0.0;
+                st.racer_steer = 0.0;
+                st.dirty_racer = false;
             }
-            ServerMessage::GameHudUpdate(GameHudSnapshot::AirHockey(hud)) => {
+            ServerMessage::GameHudUpdate(hud) => {
                 st.hud = Some(hud);
                 needs_full_render = false;
             }
@@ -195,6 +227,10 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.outcome = Some(outcome);
                 st.touching = false;
                 st.active_pointer_id = None;
+                st.throttle_pointer_id = None;
+                st.steer_pointer_id = None;
+                st.racer_throttle = 0.0;
+                st.racer_steer = 0.0;
             }
             ServerMessage::Pong { .. } => {
                 needs_full_render = false;
@@ -245,20 +281,36 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
     }
 
     if needs_name {
+        trigger_unlock_orientation();
         render_name_entry(&doc, &root, state);
         return;
     }
 
     match phase {
-        LobbyPhase::Playing => {
-            if let TouchLayoutSpec::AirHockeyPad { side } = layout {
+        LobbyPhase::Playing => match layout {
+            TouchLayoutSpec::AirHockeyPad { side } => {
                 render_air_hockey_pad(&doc, &root, state, side);
-            } else {
+            }
+            TouchLayoutSpec::TopDownRacerPad {
+                car_color,
+                time_trial,
+            } => {
+                trigger_landscape_lock();
+                render_racer_pad(&doc, &root, state, car_color, time_trial);
+            }
+            _ => {
+                trigger_unlock_orientation();
                 render_lobby_view(&doc, &root, state);
             }
+        },
+        LobbyPhase::PostGame => {
+            trigger_unlock_orientation();
+            render_post_game(&doc, &root, state);
         }
-        LobbyPhase::PostGame => render_post_game(&doc, &root, state),
-        LobbyPhase::AwaitingHost | LobbyPhase::Lobby => render_lobby_view(&doc, &root, state),
+        LobbyPhase::AwaitingHost | LobbyPhase::Lobby => {
+            trigger_unlock_orientation();
+            render_lobby_view(&doc, &root, state);
+        }
     }
 }
 
@@ -309,18 +361,66 @@ fn render_name_entry(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
 }
 
 fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<ControllerState>>) {
-    let (is_host, lobby) = {
+    let (is_host, my_id, lobby) = {
         let st = state.borrow();
-        (st.is_host(), st.lobby.clone())
+        (st.is_host(), st.player_id, st.lobby.clone())
     };
     let Some(lobby) = lobby else {
         render_static_message(doc, "Lobby", "Waiting for lobby state...");
         return;
     };
 
+    let is_racer = lobby.selected_game == GameId::TopDownRacer;
     let card = doc.create_element("section").unwrap();
-    card.set_class_name("card");
+    card.set_class_name("card lobby-card");
 
+    // Header
+    let header = doc.create_element("div").unwrap();
+    header.set_class_name("header-row");
+    header.set_inner_html(&format!(
+        "<h1 class=\"title-sm\">COUCHDECK</h1><span class=\"pill\">{}</span>",
+        if is_host { "HOST" } else { "PLAYER" }
+    ));
+    let _ = card.append_child(&header);
+
+    // Game selector for Host, or selected game title for guest players
+    if is_host && lobby.available_games.len() > 1 {
+        let picker = doc.create_element("div").unwrap();
+        picker.set_class_name("game-picker");
+        for game in &lobby.available_games {
+            let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+            let active = game.id == lobby.selected_game;
+            btn.set_class_name(if active {
+                "game-tab game-tab-active"
+            } else {
+                "game-tab"
+            });
+            btn.set_text_content(Some(&game.name));
+            let state = Rc::clone(state);
+            let gid = game.id;
+            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                state
+                    .borrow()
+                    .send(&ClientMessage::SelectGame { game_id: gid });
+            });
+            let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+            cb.forget();
+            let _ = picker.append_child(&btn);
+        }
+        let _ = card.append_child(&picker);
+    } else {
+        let title = doc.create_element("h2").unwrap();
+        title.set_class_name("section-title");
+        title.set_text_content(Some(&format!(
+            "Game: {}",
+            lobby.selected_game.display_name()
+        )));
+        let _ = card.append_child(&title);
+    }
+
+    // Player list
+    let ul = doc.create_element("ul").unwrap();
+    ul.set_class_name("player-list");
     let mut players_html = String::new();
     for p in &lobby.players {
         let badge = if p.role == PlayerRole::Host {
@@ -328,24 +428,84 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
         } else {
             "PLAYER"
         };
+        let swatch = if is_racer {
+            format!(
+                "<span class=\"player-swatch\" style=\"background:{};\"></span>",
+                p.car_color.css_hex()
+            )
+        } else {
+            String::new()
+        };
         players_html.push_str(&format!(
-            "<li class=\"player-row\"><span>{}</span><span class=\"pill\">{}</span></li>",
+            "<li class=\"player-row\"><span class=\"player-name-wrap\">{}<span>{}</span></span><span class=\"pill\">{}</span></li>",
+            swatch,
             escape_html(&p.name),
             badge
         ));
     }
+    ul.set_inner_html(&players_html);
+    let _ = card.append_child(&ul);
 
-    card.set_inner_html(&format!(
-        "<div class=\"header-row\">\
-           <h1 class=\"title-sm\">COUCHDECK</h1>\
-           <span class=\"pill\">{}</span>\
-         </div>\
-         <h2 class=\"section-title\">Game: {}</h2>\
-         <ul class=\"player-list\">{}</ul>",
-        if is_host { "HOST" } else { "PLAYER" },
-        escape_html(lobby.selected_game.display_name()),
-        players_html
-    ));
+    // Unique Car Color Picker (visible to ALL players when Top-Down Racer is selected)
+    if is_racer {
+        let color_sec = doc.create_element("div").unwrap();
+        color_sec.set_class_name("color-section");
+        let lbl = doc.create_element("div").unwrap();
+        lbl.set_class_name("opt-label");
+        lbl.set_text_content(Some("Your Car Color (Unique)"));
+        let _ = color_sec.append_child(&lbl);
+
+        let grid = doc.create_element("div").unwrap();
+        grid.set_class_name("color-picker");
+        for color in CarColor::ALL {
+            let owner = lobby
+                .players
+                .iter()
+                .find(|p| p.connected && p.car_color == color);
+            let is_mine = owner.map(|p| Some(p.id) == my_id).unwrap_or(false);
+            let taken_by_other = owner.is_some() && !is_mine;
+
+            let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+            let mut cls = String::from("color-swatch");
+            if is_mine {
+                cls.push_str(" swatch-mine");
+            } else if taken_by_other {
+                cls.push_str(" swatch-taken");
+            }
+            btn.set_class_name(&cls);
+            btn.set_disabled(taken_by_other);
+            let _ = btn.set_attribute(
+                "style",
+                &format!("background:{};", color.css_hex()),
+            );
+            let _ = btn.set_attribute("title", color.label());
+
+            if is_mine {
+                btn.set_text_content(Some("✓"));
+            } else if let Some(other) = owner {
+                let initial = other
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_ascii_uppercase()
+                    .to_string();
+                btn.set_text_content(Some(&initial));
+            }
+
+            if !taken_by_other && !is_mine {
+                let state = Rc::clone(state);
+                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                    state.borrow().send(&ClientMessage::SetCarColor { color });
+                });
+                let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+                cb.forget();
+            }
+            let _ = grid.append_child(&btn);
+        }
+        let _ = color_sec.append_child(&grid);
+        let _ = card.append_child(&color_sec);
+    }
 
     // Host pre-game configuration panel generated dynamically from MinigameMetadata.options
     if is_host {
@@ -364,80 +524,202 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
                     .cloned()
                     .unwrap_or_else(|| spec.default_value());
 
-                if let (
-                    GameOptionKind::IntRange {
-                        min,
-                        max,
-                        step,
-                        unit,
-                        ..
-                    },
-                    GameOptionValue::Int(val),
-                ) = (&spec.kind, current_val)
-                {
-                    let row = doc.create_element("div").unwrap();
-                    row.set_class_name("option-row");
-                    row.set_inner_html(&format!(
-                        "<div class=\"opt-meta\">\
-                           <div class=\"opt-label\">{}</div>\
-                           <div class=\"opt-desc\">{}</div>\
-                         </div>",
-                        escape_html(&spec.label),
-                        escape_html(&spec.description)
-                    ));
+                match (&spec.kind, current_val) {
+                    (
+                        GameOptionKind::IntRange {
+                            min,
+                            max,
+                            step,
+                            unit,
+                            ..
+                        },
+                        GameOptionValue::Int(val),
+                    ) => {
+                        let row = doc.create_element("div").unwrap();
+                        row.set_class_name("option-row");
+                        row.set_inner_html(&format!(
+                            "<div class=\"opt-meta\">\
+                               <div class=\"opt-label\">{}</div>\
+                               <div class=\"opt-desc\">{}</div>\
+                             </div>",
+                            escape_html(&spec.label),
+                            escape_html(&spec.description)
+                        ));
 
-                    let ctrl = doc.create_element("div").unwrap();
-                    ctrl.set_class_name("stepper");
+                        let ctrl = doc.create_element("div").unwrap();
+                        ctrl.set_class_name("stepper");
 
-                    let minus: HtmlButtonElement =
-                        doc.create_element("button").unwrap().dyn_into().unwrap();
-                    minus.set_class_name("btn-step");
-                    minus.set_text_content(Some("-"));
-                    minus.set_disabled(val - *step < *min);
-                    {
+                        let minus: HtmlButtonElement =
+                            doc.create_element("button").unwrap().dyn_into().unwrap();
+                        minus.set_class_name("btn-step");
+                        minus.set_text_content(Some("-"));
+                        minus.set_disabled(val - *step < *min);
+                        {
+                            let state = Rc::clone(state);
+                            let key = spec.key.clone();
+                            let next_v = (val - *step).max(*min);
+                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                state.borrow().send(&ClientMessage::SetOption {
+                                    key: key.clone(),
+                                    value: GameOptionValue::Int(next_v),
+                                });
+                            });
+                            let _ = minus.add_event_listener_with_callback(
+                                "click",
+                                cb.as_ref().unchecked_ref(),
+                            );
+                            cb.forget();
+                        }
+
+                        let readout = doc.create_element("span").unwrap();
+                        readout.set_class_name("step-val");
+                        readout.set_text_content(Some(&format!("{}{}", val, unit)));
+
+                        let plus: HtmlButtonElement =
+                            doc.create_element("button").unwrap().dyn_into().unwrap();
+                        plus.set_class_name("btn-step");
+                        plus.set_text_content(Some("+"));
+                        plus.set_disabled(val + *step > *max);
+                        {
+                            let state = Rc::clone(state);
+                            let key = spec.key.clone();
+                            let next_v = (val + *step).min(*max);
+                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                state.borrow().send(&ClientMessage::SetOption {
+                                    key: key.clone(),
+                                    value: GameOptionValue::Int(next_v),
+                                });
+                            });
+                            let _ = plus.add_event_listener_with_callback(
+                                "click",
+                                cb.as_ref().unchecked_ref(),
+                            );
+                            cb.forget();
+                        }
+
+                        let _ = ctrl.append_child(&minus);
+                        let _ = ctrl.append_child(&readout);
+                        let _ = ctrl.append_child(&plus);
+                        let _ = row.append_child(&ctrl);
+                        let _ = opts_box.append_child(&row);
+                    }
+                    (GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(selected)) => {
+                        if spec.key == "track_id" {
+                            // Visual 3x3 Track Selector with live mini-track outlines
+                            let sec = doc.create_element("div").unwrap();
+                            sec.set_class_name("track-section");
+                            let lbl = doc.create_element("div").unwrap();
+                            lbl.set_class_name("opt-label");
+                            lbl.set_text_content(Some("Select Track (9 Circuits)"));
+                            let _ = sec.append_child(&lbl);
+
+                            let grid = doc.create_element("div").unwrap();
+                            grid.set_class_name("track-grid");
+
+                            for (idx, name) in options.iter().enumerate() {
+                                let tile: HtmlButtonElement =
+                                    doc.create_element("button").unwrap().dyn_into().unwrap();
+                                tile.set_class_name(if idx as u8 == selected {
+                                    "track-tile track-tile-active"
+                                } else {
+                                    "track-tile"
+                                });
+
+                                let mini: HtmlCanvasElement =
+                                    doc.create_element("canvas").unwrap().dyn_into().unwrap();
+                                mini.set_class_name("track-canvas");
+                                mini.set_width(116);
+                                mini.set_height(66);
+                                draw_mini_track_canvas(&mini, idx as u8);
+                                let _ = tile.append_child(&mini);
+
+                                let cap = doc.create_element("span").unwrap();
+                                cap.set_class_name("track-tile-name");
+                                cap.set_text_content(Some(name));
+                                let _ = tile.append_child(&cap);
+
+                                let state = Rc::clone(state);
+                                let key = spec.key.clone();
+                                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                    state.borrow().send(&ClientMessage::SetOption {
+                                        key: key.clone(),
+                                        value: GameOptionValue::Choice(idx as u8),
+                                    });
+                                });
+                                let _ = tile.add_event_listener_with_callback(
+                                    "click",
+                                    cb.as_ref().unchecked_ref(),
+                                );
+                                cb.forget();
+                                let _ = grid.append_child(&tile);
+                            }
+
+                            let _ = sec.append_child(&grid);
+                            let _ = opts_box.append_child(&sec);
+                        } else {
+                            let row = doc.create_element("div").unwrap();
+                            row.set_class_name("option-row");
+                            let lbl = doc.create_element("div").unwrap();
+                            lbl.set_class_name("opt-label");
+                            lbl.set_text_content(Some(&spec.label));
+                            let _ = row.append_child(&lbl);
+
+                            let pills = doc.create_element("div").unwrap();
+                            pills.set_class_name("choice-pills");
+                            for (idx, opt_name) in options.iter().enumerate() {
+                                let b: HtmlButtonElement =
+                                    doc.create_element("button").unwrap().dyn_into().unwrap();
+                                b.set_class_name(if idx as u8 == selected {
+                                    "choice-pill choice-pill-active"
+                                } else {
+                                    "choice-pill"
+                                });
+                                b.set_text_content(Some(opt_name));
+                                let state = Rc::clone(state);
+                                let key = spec.key.clone();
+                                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                    state.borrow().send(&ClientMessage::SetOption {
+                                        key: key.clone(),
+                                        value: GameOptionValue::Choice(idx as u8),
+                                    });
+                                });
+                                let _ = b.add_event_listener_with_callback(
+                                    "click",
+                                    cb.as_ref().unchecked_ref(),
+                                );
+                                cb.forget();
+                                let _ = pills.append_child(&b);
+                            }
+                            let _ = row.append_child(&pills);
+                            let _ = opts_box.append_child(&row);
+                        }
+                    }
+                    (GameOptionKind::Bool { .. }, GameOptionValue::Bool(val)) => {
+                        let row = doc.create_element("div").unwrap();
+                        row.set_class_name("option-row");
+                        row.set_inner_html(&format!(
+                            "<div class=\"opt-meta\"><div class=\"opt-label\">{}</div></div>",
+                            escape_html(&spec.label)
+                        ));
+                        let toggle: HtmlButtonElement =
+                            doc.create_element("button").unwrap().dyn_into().unwrap();
+                        toggle.set_class_name("btn-step");
+                        toggle.set_text_content(Some(if val { "ON" } else { "OFF" }));
                         let state = Rc::clone(state);
                         let key = spec.key.clone();
-                        let next_v = (val - *step).max(*min);
                         let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
                             state.borrow().send(&ClientMessage::SetOption {
                                 key: key.clone(),
-                                value: GameOptionValue::Int(next_v),
+                                value: GameOptionValue::Bool(!val),
                             });
                         });
-                        let _ = minus
+                        let _ = toggle
                             .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
                         cb.forget();
+                        let _ = row.append_child(&toggle);
+                        let _ = opts_box.append_child(&row);
                     }
-
-                    let readout = doc.create_element("span").unwrap();
-                    readout.set_class_name("step-val");
-                    readout.set_text_content(Some(&format!("{}{}", val, unit)));
-
-                    let plus: HtmlButtonElement =
-                        doc.create_element("button").unwrap().dyn_into().unwrap();
-                    plus.set_class_name("btn-step");
-                    plus.set_text_content(Some("+"));
-                    plus.set_disabled(val + *step > *max);
-                    {
-                        let state = Rc::clone(state);
-                        let key = spec.key.clone();
-                        let next_v = (val + *step).min(*max);
-                        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                            state.borrow().send(&ClientMessage::SetOption {
-                                key: key.clone(),
-                                value: GameOptionValue::Int(next_v),
-                            });
-                        });
-                        let _ = plus
-                            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-                        cb.forget();
-                    }
-
-                    let _ = ctrl.append_child(&minus);
-                    let _ = ctrl.append_child(&readout);
-                    let _ = ctrl.append_child(&plus);
-                    let _ = row.append_child(&ctrl);
-                    let _ = opts_box.append_child(&row);
+                    _ => {}
                 }
             }
             let _ = card.append_child(&opts_box);
@@ -464,13 +746,22 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
         }
         let _ = card.append_child(&qr_btn);
 
-        // Start Match button
+        // Start Match / Race / Time Trial button
         let start_btn: HtmlButtonElement =
             doc.create_element("button").unwrap().dyn_into().unwrap();
         start_btn.set_class_name("btn btn-primary");
         start_btn.set_disabled(!lobby.can_start);
+        let ready_label = if is_racer {
+            if lobby.players.len() <= 1 {
+                "Start Time Trial"
+            } else {
+                "Start Race"
+            }
+        } else {
+            "Start Match"
+        };
         start_btn.set_text_content(Some(
-            lobby.start_block_reason.as_deref().unwrap_or("Start Match"),
+            lobby.start_block_reason.as_deref().unwrap_or(ready_label),
         ));
         {
             let state = Rc::clone(state);
@@ -492,6 +783,69 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
 
     let _ = root.append_child(&card);
 }
+
+fn draw_mini_track_canvas(canvas: &HtmlCanvasElement, track_id: u8) {
+    let Ok(Some(ctx_obj)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = ctx_obj.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+    let w = canvas.width() as f64;
+    let h = canvas.height() as f64;
+
+    ctx.set_fill_style_str("#0d261a");
+    ctx.fill_rect(0.0, 0.0, w, h);
+
+    let track = build_track(track_id);
+    if track.points.is_empty() {
+        return;
+    }
+    let scale = ((w - 14.0) / (2.0 * TRACK_WORLD_HALF_W as f64))
+        .min((h - 12.0) / (2.0 * TRACK_WORLD_HALF_H as f64));
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+
+    ctx.set_line_join("round");
+    ctx.set_line_cap("round");
+    ctx.begin_path();
+    for (i, p) in track.points.iter().enumerate() {
+        let px = cx + (p.x as f64) * scale;
+        let py = cy + (p.y as f64) * scale;
+        if i == 0 {
+            ctx.move_to(px, py);
+        } else {
+            ctx.line_to(px, py);
+        }
+    }
+    ctx.close_path();
+
+    let road_w = ((track.road_half_width as f64) * 2.0 * scale).max(4.5);
+    ctx.set_stroke_style_str("#dc2626");
+    ctx.set_line_width(road_w + 2.5);
+    ctx.stroke();
+
+    ctx.set_stroke_style_str("#475569");
+    ctx.set_line_width(road_w);
+    ctx.stroke();
+
+    // Start marker
+    let sp = track.points[track.start_index];
+    ctx.begin_path();
+    let _ = ctx.arc(
+        cx + (sp.x as f64) * scale,
+        cy + (sp.y as f64) * scale,
+        3.0,
+        0.0,
+        std::f64::consts::TAU,
+    );
+    ctx.set_fill_style_str("#facc15");
+    ctx.fill();
+}
+
+// ---------------------------------------------------------------------------
+// Air Hockey Touch Pad
+// ---------------------------------------------------------------------------
 
 fn render_air_hockey_pad(
     doc: &Document,
@@ -522,21 +876,21 @@ fn render_air_hockey_pad(
     let _ = wrap.append_child(&canvas);
     let _ = root.append_child(&wrap);
 
-    // Pointer event capture with latest-sample coalescing
-    attach_pointer_handlers(&canvas, state);
-    ensure_raf_loop(state, side);
+    attach_air_hockey_pointer_handlers(&canvas, state);
+    ensure_air_hockey_raf_loop(state, side);
     update_live_hud(state);
 }
 
-/// Centered touch sensitivity gain: inner 80% of the touch pad maps to 100%
-/// of the player's half, improving reach and avoiding Android edge-swipe zones.
 const TOUCH_SENSITIVITY_GAIN: f32 = 1.25;
 
 fn apply_touch_sensitivity(raw_norm: f32) -> f32 {
     (0.5 + (raw_norm - 0.5) * TOUCH_SENSITIVITY_GAIN).clamp(0.0, 1.0)
 }
 
-fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<ControllerState>>) {
+fn attach_air_hockey_pointer_handlers(
+    canvas: &HtmlCanvasElement,
+    state: &Rc<RefCell<ControllerState>>,
+) {
     let update_from_event =
         |canvas: &HtmlCanvasElement, st: &mut ControllerState, ev: &PointerEvent| {
             let rect = canvas.get_bounding_client_rect();
@@ -550,7 +904,6 @@ fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<Contro
             st.dirty_touch = true;
         };
 
-    // pointerdown (flushes immediately so first contact has zero rAF delay)
     {
         let state = Rc::clone(state);
         let c = canvas.clone();
@@ -576,7 +929,6 @@ fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<Contro
         cb.forget();
     }
 
-    // pointermove
     {
         let state = Rc::clone(state);
         let c = canvas.clone();
@@ -591,7 +943,6 @@ fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<Contro
         cb.forget();
     }
 
-    // pointerup / pointercancel
     for evt_name in ["pointerup", "pointercancel"] {
         let state = Rc::clone(state);
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
@@ -607,7 +958,7 @@ fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<Contro
     }
 }
 
-fn ensure_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) {
+fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) {
     if state.borrow().raf_running {
         return;
     }
@@ -626,7 +977,6 @@ fn ensure_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) {
                 st.raf_running = false;
                 false
             } else {
-                // Backpressure guard: drop stale samples if socket send queue is non-empty.
                 if st.dirty_touch && st.ws.buffered_amount() == 0 {
                     st.input_seq = st.input_seq.wrapping_add(1);
                     let input = AirHockeyInput {
@@ -687,7 +1037,6 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
     ctx.set_fill_style_str("#0b1224");
     ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
-    // Subtle inner active-zone guide reflecting TOUCH_SENSITIVITY_GAIN
     let margin = (1.0 - (1.0 / TOUCH_SENSITIVITY_GAIN as f64)) * 0.5;
     let gx = (w as f64) * margin;
     let gy = (h as f64) * margin;
@@ -697,7 +1046,6 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
     ctx.set_line_width(2.0);
     ctx.stroke_rect(gx, gy, gw, gh);
 
-    // Subtle centerline indicator along right edge (for Left player) or left edge (for Right player)
     let accent = match side {
         Side::Left => "#22d3ee",
         Side::Right => "#f43f5e",
@@ -708,7 +1056,6 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
         Side::Right => ctx.fill_rect(gx, gy, 5.0, gh),
     }
 
-    // Touch mallet reticle mapped inside the active-zone guide
     let px = gx + (nx as f64) * gw;
     let py = gy + (ny as f64) * gh;
     let r = if touching { 42.0 } else { 30.0 };
@@ -724,6 +1071,388 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
     ctx.fill();
 }
 
+// ---------------------------------------------------------------------------
+// Top-Down Racer Multi-Touch Landscape Controller
+// Left ~34%: Fwd (up) / Rev (down) proportional speed pad (hold-to-drive)
+// Right ~66%: <--- o ---> proportional steering pad
+// ---------------------------------------------------------------------------
+
+const RACER_SPLIT_RATIO: f64 = 0.34;
+const THROTTLE_DEADZONE: f32 = 0.06;
+const STEER_DEADZONE: f32 = 0.04;
+
+fn render_racer_pad(
+    doc: &Document,
+    root: &Element,
+    state: &Rc<RefCell<ControllerState>>,
+    car_color: CarColor,
+    time_trial: bool,
+) {
+    let wrap = doc.create_element("div").unwrap();
+    wrap.set_class_name("pad-shell");
+
+    let hud = doc.create_element("div").unwrap();
+    hud.set_id("live-hud");
+    hud.set_class_name("pad-hud racer-hud");
+    let mode = if time_trial { "TIME TRIAL" } else { "RACE" };
+    hud.set_inner_html(&format!(
+        "<span class=\"player-swatch\" style=\"background:{};\"></span><span>{} — READY</span>",
+        car_color.css_hex(),
+        mode
+    ));
+    let _ = wrap.append_child(&hud);
+
+    let canvas: HtmlCanvasElement = doc.create_element("canvas").unwrap().dyn_into().unwrap();
+    canvas.set_id("racer-pad");
+    canvas.set_class_name("touch-pad");
+    let _ = wrap.append_child(&canvas);
+    let _ = root.append_child(&wrap);
+
+    attach_racer_pointer_handlers(&canvas, state);
+    ensure_racer_raf_loop(state, car_color);
+    update_live_hud(state);
+}
+
+fn map_with_deadzone_and_gain(raw_signed: f32, deadzone: f32, gain: f32) -> f32 {
+    let mag = raw_signed.abs();
+    if mag <= deadzone {
+        return 0.0;
+    }
+    let scaled = ((mag - deadzone) / (1.0 - deadzone)) * gain;
+    raw_signed.signum() * scaled.clamp(0.0, 1.0)
+}
+
+fn compute_racer_throttle(canvas: &HtmlCanvasElement, client_y: f64) -> f32 {
+    let rect = canvas.get_bounding_client_rect();
+    let h = rect.height().max(1.0);
+    let norm_y = ((client_y - rect.top()) / h) as f32;
+    // Top = +1.0 (Fwd), center = 0.0, bottom = -1.0 (Rev)
+    let raw = (0.5 - norm_y) * 2.0;
+    map_with_deadzone_and_gain(raw, THROTTLE_DEADZONE, 1.18)
+}
+
+fn compute_racer_steer(canvas: &HtmlCanvasElement, client_x: f64) -> f32 {
+    let rect = canvas.get_bounding_client_rect();
+    let w = rect.width().max(1.0);
+    let split_x = w * RACER_SPLIT_RATIO;
+    let right_w = (w - split_x).max(1.0);
+    let local_x = (client_x - rect.left() - split_x) / right_w;
+    // Left = -1.0, center = 0.0, right = +1.0
+    let raw = (local_x as f32 - 0.5) * 2.0;
+    map_with_deadzone_and_gain(raw, STEER_DEADZONE, 1.22)
+}
+
+fn attach_racer_pointer_handlers(
+    canvas: &HtmlCanvasElement,
+    state: &Rc<RefCell<ControllerState>>,
+) {
+    // pointerdown: assign to left throttle zone or right steering zone independently
+    {
+        let state = Rc::clone(state);
+        let c = canvas.clone();
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
+            ev.prevent_default();
+            let _ = c.set_pointer_capture(ev.pointer_id());
+            let rect = c.get_bounding_client_rect();
+            let rel_x = ev.client_x() as f64 - rect.left();
+            let is_left = rel_x < rect.width() * RACER_SPLIT_RATIO;
+
+            let mut st = state.borrow_mut();
+            if is_left {
+                if st.throttle_pointer_id.is_none() {
+                    st.throttle_pointer_id = Some(ev.pointer_id());
+                    st.racer_throttle = compute_racer_throttle(&c, ev.client_y() as f64);
+                    st.dirty_racer = true;
+                    st.flush_racer_input();
+                }
+            } else if st.steer_pointer_id.is_none() {
+                st.steer_pointer_id = Some(ev.pointer_id());
+                st.racer_steer = compute_racer_steer(&c, ev.client_x() as f64);
+                st.dirty_racer = true;
+                st.flush_racer_input();
+            }
+        });
+        let _ = canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    // pointermove: update whichever independent zone owns this pointer_id
+    {
+        let state = Rc::clone(state);
+        let c = canvas.clone();
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
+            ev.prevent_default();
+            let pid = ev.pointer_id();
+            let mut st = state.borrow_mut();
+            if st.throttle_pointer_id == Some(pid) {
+                st.racer_throttle = compute_racer_throttle(&c, ev.client_y() as f64);
+                st.dirty_racer = true;
+            } else if st.steer_pointer_id == Some(pid) {
+                st.racer_steer = compute_racer_steer(&c, ev.client_x() as f64);
+                st.dirty_racer = true;
+            }
+        });
+        let _ = canvas.add_event_listener_with_callback("pointermove", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    // pointerup / pointercancel: spring-back to neutral (0.0) & flush immediately
+    for evt_name in ["pointerup", "pointercancel"] {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
+            let pid = ev.pointer_id();
+            let mut st = state.borrow_mut();
+            if st.throttle_pointer_id == Some(pid) {
+                st.throttle_pointer_id = None;
+                st.racer_throttle = 0.0;
+                st.dirty_racer = true;
+                st.flush_racer_input();
+            } else if st.steer_pointer_id == Some(pid) {
+                st.steer_pointer_id = None;
+                st.racer_steer = 0.0;
+                st.dirty_racer = true;
+                st.flush_racer_input();
+            }
+        });
+        let _ = canvas.add_event_listener_with_callback(evt_name, cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+}
+
+fn ensure_racer_raf_loop(state: &Rc<RefCell<ControllerState>>, car_color: CarColor) {
+    if state.borrow().raf_running {
+        return;
+    }
+    state.borrow_mut().raf_running = true;
+
+    type RafCallback = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
+    let f: RafCallback = Rc::new(RefCell::new(None));
+    let g = Rc::clone(&f);
+    let state_loop = Rc::clone(state);
+
+    *g.borrow_mut() = Some(Closure::new(move || {
+        let still_playing = {
+            let mut st = state_loop.borrow_mut();
+            let is_racer = matches!(st.layout, TouchLayoutSpec::TopDownRacerPad { .. });
+            if !is_racer {
+                st.raf_running = false;
+                false
+            } else {
+                if st.dirty_racer {
+                    st.flush_racer_input();
+                }
+                draw_racer_pad(
+                    st.racer_throttle,
+                    st.racer_steer,
+                    st.throttle_pointer_id.is_some(),
+                    st.steer_pointer_id.is_some(),
+                    car_color,
+                );
+                true
+            }
+        };
+
+        if still_playing {
+            if let Ok(win) = window() {
+                if let Some(cb) = f.borrow().as_ref() {
+                    let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+                }
+            }
+        }
+    }));
+
+    if let Ok(win) = window() {
+        if let Some(cb) = g.borrow().as_ref() {
+            let _ = win.request_animation_frame(cb.as_ref().unchecked_ref());
+        }
+    }
+}
+
+fn draw_racer_pad(
+    throttle: f32,
+    steer: f32,
+    throttle_active: bool,
+    steer_active: bool,
+    car_color: CarColor,
+) {
+    let Ok(win) = window() else { return };
+    let Ok(doc) = document(&win) else { return };
+    let Some(el) = doc.get_element_by_id("racer-pad") else {
+        return;
+    };
+    let Ok(canvas) = el.dyn_into::<HtmlCanvasElement>() else {
+        return;
+    };
+
+    let rect = canvas.get_bounding_client_rect();
+    let w = (rect.width() as u32).max(1);
+    let h = (rect.height() as u32).max(1);
+    if canvas.width() != w || canvas.height() != h {
+        canvas.set_width(w);
+        canvas.set_height(h);
+    }
+
+    let Ok(Some(ctx_obj)) = canvas.get_context("2d") else {
+        return;
+    };
+    let Ok(ctx) = ctx_obj.dyn_into::<CanvasRenderingContext2d>() else {
+        return;
+    };
+
+    let wf = w as f64;
+    let hf = h as f64;
+    let pad = 12.0;
+    let gap = 12.0;
+    let split_x = wf * RACER_SPLIT_RATIO;
+
+    // Background
+    ctx.set_fill_style_str("#0a0f1e");
+    ctx.fill_rect(0.0, 0.0, wf, hf);
+
+    // ---- LEFT ZONE: Speed (Fwd ↑ / Rev ↓) ----
+    let lx = pad;
+    let ly = pad;
+    let lw = (split_x - pad - gap * 0.5).max(40.0);
+    let lh = (hf - pad * 2.0).max(60.0);
+    let l_cx = lx + lw * 0.5;
+    let l_cy = ly + lh * 0.5;
+
+    ctx.set_fill_style_str("#111930");
+    ctx.fill_rect(lx, ly, lw, lh);
+    ctx.set_stroke_style_str(if throttle_active { "#38bdf8" } else { "#263656" });
+    ctx.set_line_width(3.0);
+    ctx.stroke_rect(lx, ly, lw, lh);
+
+    // Horizontal neutral divider
+    ctx.set_stroke_style_str("#334155");
+    ctx.set_line_width(2.0);
+    ctx.begin_path();
+    ctx.move_to(lx + 10.0, l_cy);
+    ctx.line_to(lx + lw - 10.0, l_cy);
+    ctx.stroke();
+
+    // Vertical gauge track
+    let track_half_h = (lh * 0.42).max(16.0);
+    ctx.set_fill_style_str("#1e293b");
+    ctx.fill_rect(l_cx - 10.0, l_cy - track_half_h, 20.0, track_half_h * 2.0);
+
+    // Active speed fill from center
+    if throttle.abs() > 0.01 {
+        let fill_h = (throttle.abs() as f64) * track_half_h;
+        ctx.set_fill_style_str(if throttle > 0.0 { "#22c55e" } else { "#f97316" });
+        if throttle > 0.0 {
+            ctx.fill_rect(l_cx - 10.0, l_cy - fill_h, 20.0, fill_h);
+        } else {
+            ctx.fill_rect(l_cx - 10.0, l_cy, 20.0, fill_h);
+        }
+    }
+
+    // Labels & arrows (Fwd ↑ / Rev ↓)
+    ctx.set_font("800 18px system-ui, sans-serif");
+    ctx.set_text_align("center");
+    ctx.set_fill_style_str("#4ade80");
+    let _ = ctx.fill_text("FWD ▲", l_cx, ly + 28.0);
+    ctx.set_fill_style_str("#fb923c");
+    let _ = ctx.fill_text("REV ▼", l_cx, ly + lh - 14.0);
+
+    // Throttle thumb handle
+    let thumb_y = l_cy - (throttle as f64) * track_half_h;
+    let thumb_r = if throttle_active { 26.0 } else { 20.0 };
+    ctx.begin_path();
+    let _ = ctx.arc(l_cx, thumb_y, thumb_r, 0.0, std::f64::consts::TAU);
+    ctx.set_fill_style_str(if throttle > 0.01 {
+        "#22c55e"
+    } else if throttle < -0.01 {
+        "#f97316"
+    } else {
+        "#475569"
+    });
+    ctx.fill();
+    ctx.begin_path();
+    let _ = ctx.arc(l_cx, thumb_y, thumb_r * 0.42, 0.0, std::f64::consts::TAU);
+    ctx.set_fill_style_str("#f8fafc");
+    ctx.fill();
+
+    // ---- RIGHT ZONE: Steering (<--- o --->) ----
+    let rx = split_x + gap * 0.5;
+    let ry = pad;
+    let rw = (wf - rx - pad).max(60.0);
+    let rh = lh;
+    let r_cx = rx + rw * 0.5;
+    let r_cy = ry + rh * 0.5;
+
+    ctx.set_fill_style_str("#111930");
+    ctx.fill_rect(rx, ry, rw, rh);
+    ctx.set_stroke_style_str(if steer_active {
+        car_color.css_hex()
+    } else {
+        "#263656"
+    });
+    ctx.set_line_width(3.0);
+    ctx.stroke_rect(rx, ry, rw, rh);
+
+    // Horizontal steering rail
+    let rail_half_w = (rw * 0.42).max(24.0);
+    ctx.set_fill_style_str("#1e293b");
+    ctx.fill_rect(r_cx - rail_half_w, r_cy - 10.0, rail_half_w * 2.0, 20.0);
+
+    // Active steering fill from center o
+    if steer.abs() > 0.01 {
+        let fill_w = (steer.abs() as f64) * rail_half_w;
+        ctx.set_fill_style_str(car_color.css_hex());
+        if steer > 0.0 {
+            ctx.fill_rect(r_cx, r_cy - 10.0, fill_w, 20.0);
+        } else {
+            ctx.fill_rect(r_cx - fill_w, r_cy - 10.0, fill_w, 20.0);
+        }
+    }
+
+    // Center neutral ring "o" and directional arrows
+    ctx.begin_path();
+    let _ = ctx.arc(r_cx, r_cy, 12.0, 0.0, std::f64::consts::TAU);
+    ctx.set_stroke_style_str("#94a3b8");
+    ctx.set_line_width(3.0);
+    ctx.stroke();
+
+    ctx.set_font("800 20px system-ui, sans-serif");
+    ctx.set_fill_style_str("#94a3b8");
+    ctx.set_text_align("left");
+    let _ = ctx.fill_text("◀ LEFT", rx + 18.0, ry + 32.0);
+    ctx.set_text_align("right");
+    let _ = ctx.fill_text("RIGHT ▶", rx + rw - 18.0, ry + 32.0);
+
+    // Steering thumb handle
+    let thumb_x = r_cx + (steer as f64) * rail_half_w;
+    let s_thumb_r = if steer_active { 32.0 } else { 24.0 };
+    ctx.begin_path();
+    let _ = ctx.arc(thumb_x, r_cy, s_thumb_r, 0.0, std::f64::consts::TAU);
+    ctx.set_fill_style_str(if steer_active {
+        car_color.css_hex()
+    } else {
+        "#475569"
+    });
+    ctx.fill();
+    ctx.begin_path();
+    let _ = ctx.arc(thumb_x, r_cy, s_thumb_r * 0.42, 0.0, std::f64::consts::TAU);
+    ctx.set_fill_style_str("#f8fafc");
+    ctx.fill();
+
+    // Non-blocking landscape suggestion if held vertically
+    if hf > wf {
+        ctx.set_font("600 13px system-ui, sans-serif");
+        ctx.set_text_align("center");
+        ctx.set_fill_style_str("#fbbf24");
+        let _ = ctx.fill_text("Rotate phone sideways for best control", r_cx, ry + rh - 14.0);
+    }
+}
+
+fn format_race_time(secs: f32) -> String {
+    let clamped = secs.max(0.0);
+    let mins = (clamped / 60.0).floor() as u32;
+    let rem = clamped - (mins as f32) * 60.0;
+    format!("{:02}:{:05.2}", mins, rem)
+}
+
 fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
     let Ok(win) = window() else { return };
     let Ok(doc) = document(&win) else { return };
@@ -731,17 +1460,63 @@ fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
         return;
     };
     let st = state.borrow();
-    if let Some(hud) = &st.hud {
-        let secs = hud.remaining_secs.ceil().max(0.0) as u32;
-        el.set_text_content(Some(&format!(
-            "{} {} - {} {}   |   {:02}:{:02}",
-            hud.left_name,
-            hud.score_left,
-            hud.score_right,
-            hud.right_name,
-            secs / 60,
-            secs % 60
-        )));
+    match &st.hud {
+        Some(GameHudSnapshot::AirHockey(hud)) => {
+            let secs = hud.remaining_secs.ceil().max(0.0) as u32;
+            el.set_text_content(Some(&format!(
+                "{} {} - {} {}   |   {:02}:{:02}",
+                hud.left_name,
+                hud.score_left,
+                hud.score_right,
+                hud.right_name,
+                secs / 60,
+                secs % 60
+            )));
+        }
+        Some(GameHudSnapshot::TopDownRacer(hud)) => {
+            let me = st
+                .player_id
+                .and_then(|pid| hud.cars.iter().find(|c| c.player_id == pid));
+            let swatch = me
+                .map(|c| {
+                    format!(
+                        "<span class=\"player-swatch\" style=\"background:{};\"></span>",
+                        c.color.css_hex()
+                    )
+                })
+                .unwrap_or_default();
+
+            let status = if hud.phase == RacePhase::Countdown {
+                let n = hud.countdown_secs.ceil().clamp(1.0, 3.0) as u8;
+                format!("{}  •  GET READY: {}", escape_html(&hud.track_name), n)
+            } else if let Some(c) = me {
+                let pos_str = if hud.time_trial {
+                    "TIME TRIAL".to_string()
+                } else {
+                    format!("POS {}/{}", c.placement, hud.cars.len())
+                };
+                let best_str = c
+                    .best_lap_secs
+                    .map(|b| format!("  •  BEST {}", format_race_time(b)))
+                    .unwrap_or_default();
+                format!(
+                    "{}  •  LAP {}/{}  •  {}{}",
+                    pos_str,
+                    c.lap,
+                    hud.total_laps,
+                    format_race_time(hud.race_elapsed_secs),
+                    best_str
+                )
+            } else {
+                format!(
+                    "{}  •  {}",
+                    escape_html(&hud.track_name),
+                    format_race_time(hud.race_elapsed_secs)
+                )
+            };
+            el.set_inner_html(&format!("{}<span>{}</span>", swatch, status));
+        }
+        None => {}
     }
 }
 
@@ -795,14 +1570,26 @@ fn render_static_message(doc: &Document, title: &str, body: &str) {
     }
 }
 
-fn trigger_immersive_mode() {
+fn call_window_helper(name: &str) {
     if let Ok(win) = window() {
-        if let Ok(func_val) = Reflect::get(&win, &JsValue::from_str("__couchdeckEnterImmersive")) {
+        if let Ok(func_val) = Reflect::get(&win, &JsValue::from_str(name)) {
             if let Ok(func) = func_val.dyn_into::<Function>() {
                 let _ = func.call0(&win);
             }
         }
     }
+}
+
+fn trigger_immersive_mode() {
+    call_window_helper("__couchdeckEnterImmersive");
+}
+
+fn trigger_landscape_lock() {
+    call_window_helper("__couchdeckLockLandscape");
+}
+
+fn trigger_unlock_orientation() {
+    call_window_helper("__couchdeckUnlockOrientation");
 }
 
 fn window() -> Result<Window, JsValue> {
@@ -853,6 +1640,5 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-// Keep HtmlElement import used cleanly when needed by DOM helpers
 #[allow(dead_code)]
 fn _touch_html_element(_el: &HtmlElement) {}

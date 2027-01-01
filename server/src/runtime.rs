@@ -138,6 +138,15 @@ impl AppRuntime {
                 }
                 Err(e) => Self::send_error(&core, player_id, e),
             },
+            ClientMessage::SetCarColor { color } => {
+                match core.lobby.set_car_color(player_id, color) {
+                    Ok(()) => {
+                        self.broadcast_lobby_locked(&core);
+                        self.publish_tv_locked(&core, None);
+                    }
+                    Err(e) => Self::send_error(&core, player_id, e),
+                }
+            }
             ClientMessage::SelectGame { game_id } => {
                 match core.lobby.select_game(player_id, game_id) {
                     Ok(()) => {

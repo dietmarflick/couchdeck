@@ -18,8 +18,8 @@ async fn main() {
         .init();
 
     let cfg = ServerConfig::parse();
-    let host_ip = cfg.advertise_host();
-    let base_url = format!("http://{}:{}", host_ip, cfg.port);
+    let detected_host = cfg.advertise_host_with_source();
+    let base_url = format!("http://{}:{}", detected_host.ip, cfg.port);
 
     let (audio_handle, audio_thread) = spawn_audio_thread(cfg.no_audio);
     let (runtime, tv_scene) = AppRuntime::new(base_url.clone(), audio_handle.clone());
@@ -36,6 +36,11 @@ async fn main() {
     let (host_url, invite_url) = runtime.tokens_and_urls().await;
     tracing::info!("==================================================");
     tracing::info!("CouchDeck v{} ready!", env!("CARGO_PKG_VERSION"));
+    tracing::info!(
+        "  Host IP            : {} ({})",
+        detected_host.ip,
+        detected_host.source
+    );
     tracing::info!("  TV Browser Preview : {}/tv", base_url);
     tracing::info!("  Host QR URL        : {}", host_url);
     tracing::info!("  Invite QR URL      : {}", invite_url);

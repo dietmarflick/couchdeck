@@ -27,7 +27,7 @@ sudo usermod -aG video,render,audio "$USER"
 ```
 If Raspberry Pi OS Desktop (X11/Wayland) is running, it holds DRM master on `/dev/dri/card*`. Either:
 1. Run on Raspberry Pi OS Lite / console mode (or `sudo systemctl stop lightdm`), **or**
-2. Run `couchdeck --headless` and open `http://localhost:8080/tv` in a browser (e.g. `DISPLAY=:0 chromium --kiosk http://localhost:8080/tv`).
+2. Run `couchdeck --headless` and open `http://localhost:8811/tv` in a browser (e.g. `DISPLAY=:0 chromium --kiosk http://localhost:8811/tv`).
 
 ---
 
@@ -59,9 +59,9 @@ To test immediately in WSL2 without setting up Rust or WASM toolchains, download
 gh release download -R dietmarflick/couchdeck -p 'couchdeck-aarch64-unknown-linux-gnu*'
 sha256sum -c couchdeck-aarch64-unknown-linux-gnu.sha256
 chmod +x couchdeck-aarch64-unknown-linux-gnu
-./couchdeck-aarch64-unknown-linux-gnu --headless --port 8080 --host-ip <YOUR_WIFI_LAN_IP>
+./couchdeck-aarch64-unknown-linux-gnu --headless
 ```
-Then open `http://localhost:8080/tv` in your Surface Pro browser and scan the **Host QR code** with your phone!
+Then open `http://localhost:8811/tv` in your Surface Pro browser and scan the **Host QR code** with your phone!
 *(You can also pin a specific version, e.g. `gh release download v0.1.0 -R dietmarflick/couchdeck -p 'couchdeck-aarch64-unknown-linux-gnu*'`.)*
 
 ### Option B — Full Development & Build Setup
@@ -96,9 +96,9 @@ Then restart WSL from PowerShell:
 ```powershell
 wsl --shutdown
 ```
-Also allow inbound TCP port `8080` through Windows Firewall (PowerShell as Administrator):
+Also allow inbound TCP port `8811` through Windows Firewall (PowerShell as Administrator):
 ```powershell
-New-NetFirewallRule -DisplayName "CouchDeck 8080" -Direction Inbound -LocalPort 8080 -Protocol TCP -Action Allow
+New-NetFirewallRule -DisplayName "CouchDeck 8811" -Direction Inbound -LocalPort 8811 -Protocol TCP -Action Allow
 ```
 *(Alternatively, pass `--host-ip <your-windows-wifi-ip>` if auto-detection picks a virtual adapter.)*
 
@@ -114,9 +114,9 @@ cargo test -p protocol -p couchdeck-server
 #### 4. Run locally on WSL2 and play with your phone!
 Because WSL2 does not expose HDMI DRM/KMS directly, run in `--headless` mode and open the built-in `/tv` spectator view in Windows Edge/Chrome:
 ```bash
-./target/release/couchdeck --headless --port 8080 --host-ip <YOUR_WIFI_LAN_IP>
+./target/release/couchdeck --headless
 ```
-1. Open `http://localhost:8080/tv` in your Surface Pro browser — this displays the live TV screen with the **Host QR code**.
+1. Open `http://localhost:8811/tv` in your Surface Pro browser — this displays the live TV screen with the **Host QR code**.
 2. Scan the Host QR code with your Pixel phone, enter your name, configure Air Hockey duration & obstacle count, and toggle the **Invite QR**.
 3. Scan the Invite QR on a second phone (or open the printed Invite URL in another browser tab), enter Player 2's name, and tap **Start Match** on the Host phone!
 
@@ -127,7 +127,7 @@ Because WSL2 does not expose HDMI DRM/KMS directly, run in `--headless` mode and
 ```text
 couchdeck [OPTIONS]
   --bind <IP>           Bind address (default: 0.0.0.0)
-  --port <PORT>         HTTP/WebSocket port (default: 8080)
+  --port <PORT>         HTTP/WebSocket port (default: 8811)
   --host-ip <IP>        Override LAN IP embedded in QR codes
   --headless            Skip DRM/KMS and use headless framebuffer backend
   --drm-device <PATH>   Explicit DRM device path (e.g. /dev/dri/card0)

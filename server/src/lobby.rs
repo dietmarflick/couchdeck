@@ -1,6 +1,6 @@
 use crate::games::{GameRegistry, PlayerSlot};
 use protocol::{
-    GameId, GameOptionValue, LobbyPhase, LobbySnapshot, PlayerId, PlayerInfo, PlayerRole,
+    CarColor, GameId, GameOptionValue, LobbyPhase, LobbySnapshot, PlayerId, PlayerInfo, PlayerRole,
 };
 use rand::Rng;
 use std::collections::BTreeMap;
@@ -14,6 +14,7 @@ pub struct ConnectedPlayer {
     pub reconnect_id: String,
     pub connected: bool,
     pub seat: Option<u8>,
+    pub car_color: CarColor,
 }
 
 impl ConnectedPlayer {
@@ -28,6 +29,7 @@ impl ConnectedPlayer {
             role: self.role,
             connected: self.connected,
             seat: self.seat,
+            car_color: self.car_color,
         }
     }
 }
@@ -142,6 +144,7 @@ impl LobbyState {
         let id = PlayerId(self.next_player_id);
         self.next_player_id += 1;
         let seat = self.next_free_seat();
+        let car_color = self.next_free_car_color();
         let rid = random_token(12);
 
         self.players.push(ConnectedPlayer {
@@ -152,6 +155,7 @@ impl LobbyState {
             reconnect_id: rid.clone(),
             connected: true,
             seat: Some(seat),
+            car_color,
         });
 
         if role == PlayerRole::Host && self.phase == LobbyPhase::AwaitingHost {
@@ -184,6 +188,35 @@ impl LobbyState {
             .ok_or_else(|| "Unknown player".to_string())?;
         player.name = trimmed;
         player.has_entered_name = true;
+        Ok(())
+    }
+
+    pub fn set_car_color(&mut self, player_id: PlayerId, color: CarColor) -> Result<(), String> {
+        if self.phase == LobbyPhase::Playing {
+            return Err("Cannot change car color while playing.".into());
+        }
+        if !self.players.iter().any(|p| p.id == player_id) {
+            return Err("Unknown player".into());
+        }
+        if let Some(owner) = self
+            .players
+            .iter()
+            .find(|p| p.id != player_id && p.connected && p.car_color == color)
+        {
+            let owner_name = if owner.has_entered_name {
+                owner.name.clone()
+            } else {
+                format!("Player {}", owner.id.0)
+            };
+            return Err(format!(
+                "{} is already taken by {}.",
+                color.label(),
+                owner_name
+            ));
+        }
+        if let Some(player) = self.players.iter_mut().find(|p| p.id == player_id) {
+            player.car_color = color;
+        }
         Ok(())
     }
 
@@ -243,6 +276,7 @@ impl LobbyState {
                 id: p.id,
                 name: p.name.clone(),
                 seat: p.seat.unwrap_or(idx as u8),
+                car_color: p.car_color,
             })
             .collect();
         slots.sort_by_key(|s| s.seat);
@@ -334,11 +368,16 @@ impl LobbyState {
             .count();
 
         if ready_count < meta.min_players as usize {
+            let noun = if meta.min_players == 1 {
+                "player"
+            } else {
+                "players"
+            };
             return (
                 false,
                 Some(format!(
-                    "Need {} named players to start {} ({} ready).",
-                    meta.min_players, meta.name, ready_count
+                    "Need {} named {} to start {} ({} ready).",
+                    meta.min_players, noun, meta.name, ready_count
                 )),
             );
         }
@@ -361,6 +400,19 @@ impl LobbyState {
             }
         }
         self.players.len() as u8
+    }
+
+    fn next_free_car_color(&self) -> CarColor {
+        for color in CarColor::ALL {
+            if !self
+                .players
+                .iter()
+                .any(|p| p.connected && p.car_color == color)
+            {
+                return color;
+            }
+        }
+        CarColor::Red
     }
 }
 
@@ -454,5 +506,57 @@ mod tests {
         lobby.disconnect(host.player_id);
         assert_eq!(lobby.phase, LobbyPhase::AwaitingHost);
         assert!(lobby.host_id().is_none());
+    }
+
+    #[test]
+    fn top_down_racer_unique_colors_and_1_to_4_players() {
+        let mut lobby = LobbyState::with_tokens("HOST", "JOIN");
+        let host = lobby.connect("HOST", None).unwrap();
+        lobby.set_name(host.player_id, "Dietmar").unwrap();
+        lobby
+            .select_game(host.player_id, GameId::TopDownRacer)
+            .unwrap();
+
+        // 1-player Time Trial is immediately startable
+        assert!(lobby.snapshot().can_start);
+
+        let host_color = lobby.player(host.player_id).unwrap().car_color;
+        let p2 = lobby.connect("JOIN", None).unwrap();
+        lobby.set_name(p2.player_id, "Alex").unwrap();
+        let p2_color = lobby.player(p2.player_id).unwrap().car_color;
+        assert_ne!(host_color, p2_color, "auto-assigned colors must be unique");
+
+        // Duplicate color is rejected
+        assert!(lobby.set_car_color(p2.player_id, host_color).is_err());
+
+        // Switching to a free color succeeds
+        lobby
+            .set_car_color(p2.player_id, CarColor::Yellow)
+            .unwrap();
+        assert_eq!(
+            lobby.player(p2.player_id).unwrap().car_color,
+            CarColor::Yellow
+        );
+
+        // Players 3 and 4 can join, 5th is rejected
+        let p3 = lobby.connect("JOIN", None).unwrap();
+        lobby.set_name(p3.player_id, "Sam").unwrap();
+        let p4 = lobby.connect("JOIN", None).unwrap();
+        lobby.set_name(p4.player_id, "Mia").unwrap();
+        assert!(lobby.connect("JOIN", None).is_err());
+
+        // Disconnecting p2 frees Yellow for p3
+        lobby.disconnect(p2.player_id);
+        lobby
+            .set_car_color(p3.player_id, CarColor::Yellow)
+            .unwrap();
+        assert_eq!(
+            lobby.player(p3.player_id).unwrap().car_color,
+            CarColor::Yellow
+        );
+
+        // Start race with 3 players
+        let slots = lobby.start_game(host.player_id).unwrap();
+        assert_eq!(slots.len(), 3);
     }
 }

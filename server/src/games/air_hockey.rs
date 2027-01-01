@@ -1113,11 +1113,13 @@ mod tests {
                 id: PlayerId(1),
                 name: "Alice".into(),
                 seat: 0,
+                car_color: protocol::CarColor::Cyan,
             },
             PlayerSlot {
                 id: PlayerId(2),
                 name: "Bob".into(),
                 seat: 1,
+                car_color: protocol::CarColor::Red,
             },
         ]
     }

@@ -5,10 +5,16 @@ pub mod drm;
 use crate::games::air_hockey::{
     interpolate_air_hockey, GOAL_HALF_H, MALLET_RADIUS, PUCK_RADIUS, RINK_HALF_H, RINK_HALF_W,
 };
+use crate::games::top_down_racer::{
+    format_time, interpolate_top_down_racer, CAR_HALF_LEN, CAR_HALF_WID, OPT_TRACK_ID,
+};
 use crate::tv::canvas::Canvas;
+use protocol::tracks::{
+    build_track, point_frame, TrackDefinition, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W,
+};
 use protocol::{
-    AirHockeyRenderState, GameOptionValue, GameRenderSnapshot, LobbyPhase, ObstacleShape,
-    PlayerRole, TvViewSnapshot,
+    AirHockeyRenderState, GameId, GameOptionValue, GameRenderSnapshot, LobbyPhase, ObstacleShape,
+    PlayerRole, RacePhase, TopDownRacerRenderState, TvViewSnapshot,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -98,13 +104,31 @@ pub fn create_tv_backend(headless: bool, drm_device: Option<&str>) -> Box<dyn Tv
     Box::new(HeadlessBackend::new())
 }
 
+/// Pre-rasterized static track surface cache so the non-scrolling track layer
+/// is rendered once per track_id and blitted in <0.5ms per frame on Raspberry Pi 3+.
+#[derive(Default)]
+pub struct TrackSurfaceCache {
+    cached_track_id: Option<u8>,
+    pixels: Vec<u32>,
+}
+
 pub fn render_scene(canvas: &mut Canvas, scene: &TvSceneBuffer, alpha: f32) {
+    let mut ephemeral = TrackSurfaceCache::default();
+    render_scene_with_cache(canvas, scene, alpha, &mut ephemeral);
+}
+
+pub fn render_scene_with_cache(
+    canvas: &mut Canvas,
+    scene: &TvSceneBuffer,
+    alpha: f32,
+    track_cache: &mut TrackSurfaceCache,
+) {
     canvas.clear(0x000A_0F1E);
 
     match scene.curr.lobby.phase {
         LobbyPhase::AwaitingHost | LobbyPhase::Lobby => render_lobby(canvas, &scene.curr),
-        LobbyPhase::Playing => {
-            if let Some(GameRenderSnapshot::AirHockey(curr_ah)) = &scene.curr.game {
+        LobbyPhase::Playing => match &scene.curr.game {
+            Some(GameRenderSnapshot::AirHockey(curr_ah)) => {
                 let state = match &scene.prev_game {
                     Some(GameRenderSnapshot::AirHockey(prev_ah)) => {
                         interpolate_air_hockey(prev_ah, curr_ah, alpha)
@@ -112,10 +136,18 @@ pub fn render_scene(canvas: &mut Canvas, scene: &TvSceneBuffer, alpha: f32) {
                     _ => curr_ah.clone(),
                 };
                 render_air_hockey(canvas, &state);
-            } else {
-                render_lobby(canvas, &scene.curr);
             }
-        }
+            Some(GameRenderSnapshot::TopDownRacer(curr_racer)) => {
+                let state = match &scene.prev_game {
+                    Some(GameRenderSnapshot::TopDownRacer(prev_racer)) => {
+                        interpolate_top_down_racer(prev_racer, curr_racer, alpha)
+                    }
+                    _ => curr_racer.clone(),
+                };
+                render_top_down_racer(canvas, &state, track_cache);
+            }
+            None => render_lobby(canvas, &scene.curr),
+        },
         LobbyPhase::PostGame => render_post_game(canvas, &scene.curr),
     }
 }
@@ -144,14 +176,23 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     canvas.stroke_rect(610, 130, 600, 530, 3, 0x0026_3656);
 
     let game_title = format!("GAME: {}", snap.lobby.selected_game.display_name());
-    canvas.draw_text(&game_title, 645, 160, 3, 0x00FB_BF24);
+    canvas.draw_text(&game_title, 645, 155, 3, 0x00FB_BF24);
 
-    canvas.draw_text("PLAYERS:", 645, 225, 3, 0x0038_BDF8);
+    let is_racer = snap.lobby.selected_game == GameId::TopDownRacer;
+
+    canvas.draw_text("PLAYERS:", 645, 205, 3, 0x0038_BDF8);
     if snap.lobby.players.is_empty() {
-        canvas.draw_text("WAITING FOR HOST...", 645, 275, 2, 0x0094_A3B8);
+        canvas.draw_text("WAITING FOR HOST...", 645, 250, 2, 0x0094_A3B8);
     } else {
         for (i, p) in snap.lobby.players.iter().enumerate() {
-            let y = 270 + (i as i32) * 44;
+            let y = 248 + (i as i32) * 38;
+            let text_x = if is_racer {
+                canvas.fill_circle(658.0, y as f32 + 10.0, 10.0, p.car_color.rgb_u32(), 1.0);
+                canvas.stroke_circle(658.0, y as f32 + 10.0, 10.0, 2.0, 0x00F8_FAFC, 0.85);
+                680
+            } else {
+                645
+            };
             let badge = if p.role == PlayerRole::Host {
                 "[HOST]"
             } else {
@@ -163,19 +204,54 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
             } else {
                 0x0064_748B
             };
-            canvas.draw_text(&line, 645, y, 3, color);
+            canvas.draw_text(&line, text_x, y, 2, color);
         }
     }
 
-    canvas.draw_text("OPTIONS:", 645, 430, 3, 0x0038_BDF8);
+    let meta = snap
+        .lobby
+        .available_games
+        .iter()
+        .find(|g| g.id == snap.lobby.selected_game);
+
+    canvas.draw_text("OPTIONS:", 645, 412, 3, 0x0038_BDF8);
     for (idx, (k, v)) in snap.lobby.current_options.iter().enumerate() {
-        let y = 475 + (idx as i32) * 36;
-        let val_str = match v {
-            GameOptionValue::Int(n) => n.to_string(),
-            GameOptionValue::Bool(b) => b.to_string(),
-            GameOptionValue::Choice(c) => c.to_string(),
+        let y = 452 + (idx as i32) * 32;
+        let (label, val_str) = if let Some(spec) = meta.and_then(|m| m.options.iter().find(|o| &o.key == k)) {
+            let pretty = match (&spec.kind, v) {
+                (protocol::GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(c)) => {
+                    options
+                        .get(*c as usize)
+                        .cloned()
+                        .unwrap_or_else(|| c.to_string())
+                }
+                (protocol::GameOptionKind::IntRange { unit, .. }, GameOptionValue::Int(n)) => {
+                    format!("{}{}", n, unit)
+                }
+                (_, GameOptionValue::Int(n)) => n.to_string(),
+                (_, GameOptionValue::Bool(b)) => b.to_string(),
+                (_, GameOptionValue::Choice(c)) => c.to_string(),
+            };
+            (spec.label.clone(), pretty)
+        } else {
+            let raw = match v {
+                GameOptionValue::Int(n) => n.to_string(),
+                GameOptionValue::Bool(b) => b.to_string(),
+                GameOptionValue::Choice(c) => c.to_string(),
+            };
+            (k.clone(), raw)
         };
-        canvas.draw_text(&format!("{}: {}", k, val_str), 645, y, 2, 0x00CB_D5E1);
+        canvas.draw_text(&format!("{}: {}", label, val_str), 645, y, 2, 0x00CB_D5E1);
+    }
+
+    // Show live mini-track preview in the lobby when Top-Down Racer is selected
+    if is_racer {
+        let track_id = match snap.lobby.current_options.get(OPT_TRACK_ID) {
+            Some(GameOptionValue::Choice(id)) => *id,
+            _ => 1,
+        };
+        let track = build_track(track_id);
+        render_track_minimap(canvas, &track, 965, 420, 220, 140);
     }
 
     if let Some(reason) = &snap.lobby.start_block_reason {
@@ -183,6 +259,55 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     } else {
         canvas.draw_text("READY! HOST CAN START.", 645, 610, 2, 0x0022_C55E);
     }
+}
+
+fn render_track_minimap(
+    canvas: &mut Canvas,
+    track: &TrackDefinition,
+    ox: i32,
+    oy: i32,
+    w: i32,
+    h: i32,
+) {
+    canvas.fill_rect(ox, oy, w, h, 0x000D_261A, 1.0);
+    canvas.stroke_rect(ox, oy, w, h, 2, 0x0033_4155);
+
+    let pad = 14.0_f32;
+    let scale_x = (w as f32 - pad * 2.0) / (2.0 * TRACK_WORLD_HALF_W);
+    let scale_y = (h as f32 - pad * 2.0) / (2.0 * TRACK_WORLD_HALF_H);
+    let scale = scale_x.min(scale_y);
+    let cx = ox as f32 + w as f32 * 0.5;
+    let cy = oy as f32 + h as f32 * 0.5;
+
+    let n = track.points.len();
+    let road_r = (track.road_half_width * scale).max(3.5);
+    for i in (0..n).step_by(2) {
+        let a = track.points[i];
+        let b = track.points[(i + 2) % n];
+        canvas.fill_capsule(
+            cx + a.x * scale,
+            cy + a.y * scale,
+            cx + b.x * scale,
+            cy + b.y * scale,
+            road_r,
+            0x0047_5569,
+            1.0,
+        );
+    }
+    // Start/finish marker
+    let sp = track.points[track.start_index];
+    let (_tx, _ty, nx, ny) = point_frame(track, track.start_index);
+    let sx = cx + sp.x * scale;
+    let sy = cy + sp.y * scale;
+    canvas.draw_line(
+        sx - nx * road_r,
+        sy - ny * road_r,
+        sx + nx * road_r,
+        sy + ny * road_r,
+        3.0,
+        0x00FA_CC15,
+        1.0,
+    );
 }
 
 fn render_air_hockey(canvas: &mut Canvas, state: &AirHockeyRenderState) {
@@ -317,6 +442,275 @@ fn render_air_hockey(canvas: &mut Canvas, state: &AirHockeyRenderState) {
     canvas.stroke_circle(px, py, pr * 0.72, 3.0, 0x00F8_FAFC, 0.9);
 }
 
+fn track_viewport() -> (f32, f32, f32) {
+    let arena_w = LOGICAL_W as f32 - 32.0;
+    let arena_h = (LOGICAL_H as f32 - 72.0) - 24.0;
+    let scale = (arena_w / (2.0 * TRACK_WORLD_HALF_W)).min(arena_h / (2.0 * TRACK_WORLD_HALF_H));
+    let cx = LOGICAL_W as f32 * 0.5;
+    let cy = 72.0 + (LOGICAL_H as f32 - 72.0) * 0.5;
+    (cx, cy, scale)
+}
+
+fn rasterize_track_background(track: &TrackDefinition) -> Vec<u32> {
+    let mut bg = Canvas::new(LOGICAL_W, LOGICAL_H);
+    // Rich dark arcade turf with subtle vertical mowing bands
+    bg.clear(0x000F_2E1D);
+    for strip in (0..LOGICAL_W as i32).step_by(64) {
+        bg.fill_rect(strip, 72, 32, (LOGICAL_H - 72) as i32, 0x0013_3824, 1.0);
+    }
+
+    let (cx, cy, scale) = track_viewport();
+    let to_px = |wx: f32, wy: f32| -> (f32, f32) { (cx + wx * scale, cy + wy * scale) };
+    let n = track.points.len();
+    let curb_r = (track.road_half_width + track.curb_width) * scale;
+    let road_r = track.road_half_width * scale;
+
+    // 1. Outer dark gravel rim
+    for i in 0..n {
+        let (ax, ay) = to_px(track.points[i].x, track.points[i].y);
+        let (bx, by) = to_px(track.points[(i + 1) % n].x, track.points[(i + 1) % n].y);
+        bg.fill_capsule(ax, ay, bx, by, curb_r + 3.0, 0x0009_1B12, 1.0);
+    }
+
+    // 2. Alternating red/white racing curbs
+    for i in 0..n {
+        let (ax, ay) = to_px(track.points[i].x, track.points[i].y);
+        let (bx, by) = to_px(track.points[(i + 1) % n].x, track.points[(i + 1) % n].y);
+        let curb_col = if (i / 3) % 2 == 0 {
+            0x00DC_2626
+        } else {
+            0x00F1_F5F9
+        };
+        bg.fill_capsule(ax, ay, bx, by, curb_r, curb_col, 1.0);
+    }
+
+    // 3. Smooth dark asphalt surface
+    for i in 0..n {
+        let (ax, ay) = to_px(track.points[i].x, track.points[i].y);
+        let (bx, by) = to_px(track.points[(i + 1) % n].x, track.points[(i + 1) % n].y);
+        bg.fill_capsule(ax, ay, bx, by, road_r, 0x0026_3040, 1.0);
+    }
+
+    // 4. Subtle dashed centerline
+    for i in (0..n).step_by(4) {
+        let (ax, ay) = to_px(track.points[i].x, track.points[i].y);
+        let (bx, by) = to_px(track.points[(i + 2) % n].x, track.points[(i + 2) % n].y);
+        bg.draw_line(ax, ay, bx, by, 2.5, 0x0047_5569, 0.75);
+    }
+
+    // 5. Checkered start/finish line across asphalt
+    let sp = track.points[track.start_index];
+    let (tx, ty, nx, ny) = point_frame(track, track.start_index);
+    let (sx, sy) = to_px(sp.x, sp.y);
+    let angle = ty.atan2(tx);
+    let checks = 8;
+    let strip_w = (road_r * 2.0) / checks as f32;
+    for row in 0..2 {
+        let along = (row as f32 - 0.5) * 7.0;
+        for col in 0..checks {
+            let across = -road_r + (col as f32 + 0.5) * strip_w;
+            let px = sx + tx * along + nx * across;
+            let py = sy + ty * along + ny * across;
+            let rgb = if (row + col) % 2 == 0 {
+                0x00F8_FAFC
+            } else {
+                0x000F_172A
+            };
+            bg.fill_rotated_rect(px, py, 3.5, strip_w * 0.5, angle, rgb, 1.0);
+        }
+    }
+
+    // 6. Forward direction arrow just ahead of start/finish (like the user's sketch!)
+    let arrow_idx = (track.start_index + 5) % n;
+    let ap = track.points[arrow_idx];
+    let (atx, aty, anx, any) = point_frame(track, arrow_idx);
+    let (ax, ay) = to_px(ap.x, ap.y);
+    let tail_x = ax - atx * 16.0;
+    let tail_y = ay - aty * 16.0;
+    let tip_x = ax + atx * 18.0;
+    let tip_y = ay + aty * 18.0;
+    bg.draw_line(tail_x, tail_y, tip_x, tip_y, 4.0, 0x00FB_BF24, 0.9);
+    bg.draw_line(
+        tip_x,
+        tip_y,
+        tip_x - atx * 10.0 + anx * 8.0,
+        tip_y - aty * 10.0 + any * 8.0,
+        4.0,
+        0x00FB_BF24,
+        0.9,
+    );
+    bg.draw_line(
+        tip_x,
+        tip_y,
+        tip_x - atx * 10.0 - anx * 8.0,
+        tip_y - aty * 10.0 - any * 8.0,
+        4.0,
+        0x00FB_BF24,
+        0.9,
+    );
+
+    bg.pixels
+}
+
+fn render_top_down_racer(
+    canvas: &mut Canvas,
+    state: &TopDownRacerRenderState,
+    track_cache: &mut TrackSurfaceCache,
+) {
+    let track = build_track(state.track_id);
+    if track_cache.cached_track_id != Some(state.track_id)
+        || track_cache.pixels.len() != canvas.pixels.len()
+    {
+        track_cache.pixels = rasterize_track_background(&track);
+        track_cache.cached_track_id = Some(state.track_id);
+    }
+    canvas.pixels.copy_from_slice(&track_cache.pixels);
+
+    // Top HUD bar (72px tall)
+    canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
+    canvas.draw_text(&track.name, 24, 14, 3, 0x00FB_BF24);
+    let mode_tag = if state.time_trial {
+        format!("TIME TRIAL - {} LAPS", state.total_laps)
+    } else {
+        format!("{} LAPS", state.total_laps)
+    };
+    canvas.draw_text(&mode_tag, 24, 44, 2, 0x0094_A3B8);
+
+    // Center live timer
+    let clock = format_time(state.race_elapsed_secs);
+    canvas.draw_text_centered(&clock, (LOGICAL_W / 2) as i32, 20, 4, 0x00F8_FAFC);
+
+    // Right side: color-coded live racer standings
+    let mut ranked = state.cars.clone();
+    ranked.sort_by_key(|c| c.placement);
+    let start_x = if ranked.len() <= 2 { 820 } else { 720 };
+    let slot_w = if ranked.len() <= 2 { 210 } else { 136 };
+    for (idx, car) in ranked.iter().take(4).enumerate() {
+        let bx = start_x + (idx as i32) * slot_w;
+        canvas.fill_circle(bx as f32 + 10.0, 26.0, 8.0, car.color.rgb_u32(), 1.0);
+        let short_name: String = car.name.chars().take(6).collect();
+        canvas.draw_text(&short_name, bx + 24, 14, 2, 0x00F8_FAFC);
+        let sub = if state.time_trial {
+            if let Some(best) = car.best_lap_secs {
+                format!("L{}/{} B:{}", car.lap, state.total_laps, format_time(best))
+            } else {
+                format!("LAP {}/{}", car.lap, state.total_laps)
+            }
+        } else {
+            format!("P{} L{}/{}", car.placement, car.lap, state.total_laps)
+        };
+        canvas.draw_text(&sub, bx + 24, 38, 2, 0x0094_A3B8);
+    }
+
+    // Draw all cars
+    let (cx, cy, scale) = track_viewport();
+    let half_l = CAR_HALF_LEN * scale;
+    let half_w = CAR_HALF_WID * scale;
+
+    for car in &state.cars {
+        let px = cx + car.x * scale;
+        let py = cy + car.y * scale;
+        let (s, c) = car.heading.sin_cos();
+
+        // Off-track dust trail when driving on grass
+        if !car.on_track && car.speed.abs() > 0.04 {
+            let dust_x = px - c * (half_l + 6.0);
+            let dust_y = py - s * (half_l + 6.0);
+            canvas.fill_circle(dust_x, dust_y, 5.0, 0x00A3_E635, 0.45);
+        }
+
+        // Ground drop shadow
+        canvas.fill_rotated_rect(
+            px + 3.0,
+            py + 3.0,
+            half_l + 1.0,
+            half_w + 1.0,
+            car.heading,
+            0x0002_0617,
+            0.55,
+        );
+
+        // 4 dark wheels tucked at corners
+        for (wx, wy) in [
+            (half_l * 0.58, half_w * 0.95),
+            (half_l * 0.58, -half_w * 0.95),
+            (-half_l * 0.58, half_w * 0.95),
+            (-half_l * 0.58, -half_w * 0.95),
+        ] {
+            let gx = px + c * wx - s * wy;
+            let gy = py + s * wx + c * wy;
+            canvas.fill_rotated_rect(gx, gy, 4.2, 2.3, car.heading, 0x0009_0D16, 1.0);
+        }
+
+        // Main colored car chassis
+        canvas.fill_rotated_rect(px, py, half_l, half_w, car.heading, car.color.rgb_u32(), 1.0);
+
+        // Center racing stripe
+        let stripe_col = if car.color == protocol::CarColor::White {
+            0x000F_172A
+        } else {
+            0x00F8_FAFC
+        };
+        canvas.fill_rotated_rect(px, py, half_l * 0.85, half_w * 0.22, car.heading, stripe_col, 0.85);
+
+        // Dark tinted windshield slightly forward of center (makes heading unmistakable!)
+        let ws_x = px + c * (half_l * 0.18);
+        let ws_y = py + s * (half_l * 0.18);
+        canvas.fill_rotated_rect(
+            ws_x,
+            ws_y,
+            half_l * 0.30,
+            half_w * 0.68,
+            car.heading,
+            0x000F_172A,
+            0.92,
+        );
+
+        // Headlights on front nose
+        for side in [-1.0_f32, 1.0_f32] {
+            let hl_x = px + c * (half_l * 0.88) - s * (side * half_w * 0.55);
+            let hl_y = py + s * (half_l * 0.88) + c * (side * half_w * 0.55);
+            canvas.fill_circle(hl_x, hl_y, 2.0, 0x00FE_F08A, 0.95);
+        }
+
+        // Reverse/brake lights on tail
+        if car.speed < -0.02 {
+            for side in [-1.0_f32, 1.0_f32] {
+                let tl_x = px - c * (half_l * 0.90) - s * (side * half_w * 0.55);
+                let tl_y = py - s * (half_l * 0.90) + c * (side * half_w * 0.55);
+                canvas.fill_circle(tl_x, tl_y, 2.6, 0x00FF_3333, 1.0);
+            }
+        }
+    }
+
+    // Countdown light bar overlay during 3..2..1
+    if state.phase == RacePhase::Countdown {
+        let box_w = 280;
+        let box_h = 110;
+        let bx = (LOGICAL_W as i32 - box_w) / 2;
+        let by = 110;
+        canvas.fill_rect(bx, by, box_w, box_h, 0x0009_0D16, 0.88);
+        canvas.stroke_rect(bx, by, box_w, box_h, 3, 0x0033_4155);
+
+        let count = state.countdown_secs.ceil().clamp(1.0, 3.0) as i32;
+        let lit = 4 - count; // 3 -> 1 light, 2 -> 2 lights, 1 -> 3 lights
+        for i in 0..3 {
+            let lx = bx as f32 + 65.0 + (i as f32) * 75.0;
+            let ly = by as f32 + 42.0;
+            let col = if i < lit { 0x00EF_4444 } else { 0x001E_293B };
+            canvas.fill_circle(lx, ly, 20.0, col, 1.0);
+            canvas.stroke_circle(lx, ly, 20.0, 2.0, 0x0047_5569, 0.9);
+        }
+        canvas.draw_text_centered(
+            &format!("READY... {}", count),
+            (LOGICAL_W / 2) as i32,
+            by + 78,
+            3,
+            0x00FB_BF24,
+        );
+    }
+}
+
 fn render_post_game(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     canvas.draw_text_centered(
         "MATCH COMPLETE",
@@ -354,6 +748,7 @@ pub fn spawn_tv_thread(
         .spawn(move || {
             let mut backend = create_tv_backend(headless, drm_device.as_deref());
             let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+            let mut track_cache = TrackSurfaceCache::default();
             let frame_duration = Duration::from_micros(16_667); // 60 Hz
 
             tracing::info!("TV render loop started (backend={})", backend.name());
@@ -368,7 +763,7 @@ pub fn spawn_tv_thread(
                     1.0
                 };
 
-                render_scene(&mut canvas, &snapshot, alpha);
+                render_scene_with_cache(&mut canvas, &snapshot, alpha, &mut track_cache);
                 if let Err(err) = backend.present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels) {
                     tracing::warn!("TV present error ({}); switching to headless backend", err);
                     backend = Box::new(HeadlessBackend::new());
@@ -427,11 +822,13 @@ mod tests {
                 id: PlayerId(1),
                 name: "P1".into(),
                 seat: 0,
+                car_color: protocol::CarColor::Cyan,
             },
             PlayerSlot {
                 id: PlayerId(2),
                 name: "P2".into(),
                 seat: 1,
+                car_color: protocol::CarColor::Red,
             },
         ];
         game.start(
@@ -446,6 +843,56 @@ mod tests {
         assert!(
             canvas.pixels.contains(&0x0006_B6D4),
             "expected left cyan mallet pixels in Air Hockey frame"
+        );
+    }
+
+    #[test]
+    fn tv_renderer_renders_top_down_racer_lobby_and_race_frames_headless() {
+        let mut lobby = LobbyState::with_tokens("HOSTTEST", "JOINTEST");
+        let host = lobby.connect("HOSTTEST", None).unwrap();
+        lobby.set_name(host.player_id, "Dietmar").unwrap();
+        lobby
+            .select_game(host.player_id, GameId::TopDownRacer)
+            .unwrap();
+        lobby
+            .set_car_color(host.player_id, protocol::CarColor::Yellow)
+            .unwrap();
+
+        let (qr_url, qr_caption) = lobby.active_qr("http://192.168.1.50:8080");
+        let mut scene = TvSceneBuffer {
+            prev_game: None,
+            curr: TvViewSnapshot {
+                lobby: lobby.snapshot(),
+                qr_url,
+                qr_caption,
+                game: None,
+                outcome: None,
+            },
+            updated_at: Instant::now(),
+            sim_dt_secs: 1.0 / 120.0,
+        };
+
+        let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+        let mut cache = TrackSurfaceCache::default();
+        render_scene_with_cache(&mut canvas, &scene, 0.5, &mut cache);
+        assert!(
+            canvas.pixels.contains(&protocol::CarColor::Yellow.rgb_u32()),
+            "expected player car color swatch in Top-Down Racer lobby"
+        );
+
+        let mut racer = crate::games::top_down_racer::TopDownRacerGame::new();
+        let slots = lobby.start_game(host.player_id).unwrap();
+        racer.start(&slots, &lobby.current_options).unwrap();
+        scene.curr.lobby.phase = LobbyPhase::Playing;
+        scene.curr.game = Some(racer.render_snapshot());
+        render_scene_with_cache(&mut canvas, &scene, 0.5, &mut cache);
+        assert!(
+            canvas.pixels.contains(&0x0026_3040),
+            "expected asphalt pixels in Top-Down Racer frame"
+        );
+        assert!(
+            canvas.pixels.contains(&protocol::CarColor::Yellow.rgb_u32()),
+            "expected yellow car pixels in Top-Down Racer frame"
         );
     }
 }

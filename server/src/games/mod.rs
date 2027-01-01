@@ -1,8 +1,9 @@
 pub mod air_hockey;
+pub mod top_down_racer;
 
 use protocol::{
-    GameHudSnapshot, GameId, GameInput, GameOptionSpec, GameOptionValue, GameRenderSnapshot,
-    MatchOutcome, MinigameMetadata, PlayerId, Side, TouchLayoutSpec,
+    CarColor, GameHudSnapshot, GameId, GameInput, GameOptionSpec, GameOptionValue,
+    GameRenderSnapshot, MatchOutcome, MinigameMetadata, PlayerId, Side, TouchLayoutSpec,
 };
 use std::collections::BTreeMap;
 
@@ -22,6 +23,14 @@ pub enum AudioCommand {
     MatchEnded,
     /// Continuous speed update driving lightsaber-like mallet filter sweeps.
     MalletMotion { left_speed: f32, right_speed: f32 },
+    /// Racing countdown tone (`final_go == true` plays the higher GO tone).
+    CountdownBeep { final_go: bool },
+    /// Car-to-car arcade bump thud.
+    CarBump { intensity: f32, pan: f32 },
+    /// Lap completion chime (`final_lap == true` for checkered flag / final lap).
+    LapCompleted { final_lap: bool },
+    /// Continuous racing engine hum & off-track gravel texture.
+    EngineHum { total_speed: f32, off_track: f32 },
     /// Silence continuous generators (e.g. when returning to lobby).
     SilenceContinuous,
 }
@@ -31,6 +40,7 @@ pub struct PlayerSlot {
     pub id: PlayerId,
     pub name: String,
     pub seat: u8,
+    pub car_color: CarColor,
 }
 
 #[derive(Debug, Default)]
@@ -66,12 +76,16 @@ pub struct GameRegistry;
 
 impl GameRegistry {
     pub fn available_games() -> Vec<MinigameMetadata> {
-        vec![air_hockey::AirHockeyGame::metadata_static()]
+        vec![
+            air_hockey::AirHockeyGame::metadata_static(),
+            top_down_racer::TopDownRacerGame::metadata_static(),
+        ]
     }
 
     pub fn metadata(id: GameId) -> MinigameMetadata {
         match id {
             GameId::AirHockey => air_hockey::AirHockeyGame::metadata_static(),
+            GameId::TopDownRacer => top_down_racer::TopDownRacerGame::metadata_static(),
         }
     }
 
@@ -86,6 +100,7 @@ impl GameRegistry {
     pub fn create(id: GameId) -> Box<dyn Minigame> {
         match id {
             GameId::AirHockey => Box::new(air_hockey::AirHockeyGame::new()),
+            GameId::TopDownRacer => Box::new(top_down_racer::TopDownRacerGame::new()),
         }
     }
 }

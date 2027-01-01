@@ -25,7 +25,7 @@
     .panel {
       background: #131c31; border: 2px solid #263656; border-radius: 18px;
       padding: 28px; display: flex; flex-direction: column; align-items: center; justify-content: center;
-      gap: 16px;
+      gap: 14px;
     }
     .panel-left { align-items: center; }
     .panel-right { align-items: flex-start; justify-content: flex-start; }
@@ -35,17 +35,30 @@
       font-family: monospace; font-size: 0.95rem; color: #94a3b8;
       background: #0b1224; padding: 8px 14px; border-radius: 8px; word-break: break-all;
     }
-    .players { width: 100%; list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    .players { width: 100%; list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
     .players li {
-      background: #0b1224; padding: 12px 16px; border-radius: 10px;
-      display: flex; justify-content: space-between; font-size: 1.15rem; font-weight: 600;
+      background: #0b1224; padding: 10px 14px; border-radius: 10px;
+      display: flex; justify-content: space-between; align-items: center; font-size: 1.1rem; font-weight: 600;
     }
-    .pill { background: #1e293b; color: #38bdf8; padding: 2px 10px; border-radius: 999px; font-size: 0.85rem; }
-    .opt-line { color: #cbd5e1; font-size: 1.05rem; }
+    .player-left { display: flex; align-items: center; gap: 10px; }
+    .color-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #f8fafc; flex-shrink: 0; }
+    .pill { background: #1e293b; color: #38bdf8; padding: 2px 10px; border-radius: 999px; font-size: 0.82rem; }
+    .opts-row { width: 100%; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .opt-line { color: #cbd5e1; font-size: 1.05rem; margin-bottom: 6px; }
+    #lobby-track-preview {
+      width: 240px; height: 144px; border-radius: 10px; border: 2px solid #334155;
+      background: #0d261a; display: none; flex-shrink: 0;
+    }
     #arena-wrap { flex: 1; display: none; flex-direction: column; }
     #hud {
       height: 64px; background: #0f172a; display: flex; align-items: center;
-      justify-content: space-between; padding: 0 40px; font-size: 1.5rem; font-weight: 800;
+      justify-content: space-between; padding: 0 32px; font-size: 1.35rem; font-weight: 800;
+      border-bottom: 1px solid #1e293b; gap: 16px;
+    }
+    .racer-pills { display: flex; align-items: center; gap: 14px; font-size: 1rem; }
+    .racer-pill {
+      display: flex; align-items: center; gap: 8px; background: #1e293b;
+      padding: 5px 12px; border-radius: 999px;
     }
     #rink { flex: 1; width: 100%; height: calc(100% - 64px); display: block; }
   </style>
@@ -65,27 +78,52 @@
         </section>
         <section class="panel panel-right">
           <h2 id="game-title" style="margin:0; color:#fbbf24; font-size:1.6rem;">Game: Air Hockey</h2>
-          <h3 style="margin:12px 0 0; color:#38bdf8;">Players</h3>
+          <h3 style="margin:6px 0 0; color:#38bdf8;">Players</h3>
           <ul class="players" id="player-list"></ul>
-          <h3 style="margin:16px 0 0; color:#38bdf8;">Options</h3>
-          <div id="option-list"></div>
+          <h3 style="margin:8px 0 0; color:#38bdf8;">Options</h3>
+          <div class="opts-row">
+            <div id="option-list"></div>
+            <canvas id="lobby-track-preview" width="240" height="144"></canvas>
+          </div>
           <div id="start-status" style="margin-top:auto; font-size:1.1rem; font-weight:700; color:#f97316;"></div>
         </section>
       </div>
     </div>
 
     <div id="arena-wrap">
-      <div id="hud">
-        <span id="left-label" style="color:#22d3ee;">Left</span>
-        <span id="score-label">0 - 0</span>
-        <span id="timer-label" style="color:#fbbf24;">02:00</span>
-        <span id="right-label" style="color:#f43f5e;">Right</span>
-      </div>
+      <div id="hud"></div>
       <canvas id="rink"></canvas>
     </div>
   </div>
 
   <script>
+    const CAR_COLORS = {
+      Red: "#ef4444",
+      Cyan: "#06b6d4",
+      Yellow: "#facc15",
+      Green: "#22c55e",
+      Orange: "#f97316",
+      Magenta: "#ec4899",
+      Purple: "#a855f7",
+      White: "#f8fafc",
+    };
+
+    const GAME_NAMES = {
+      AirHockey: "Air Hockey",
+      TopDownRacer: "Top-Down Racer",
+    };
+
+    let tracks = [];
+    let cachedTrackBg = { id: -1, w: 0, h: 0, canvas: null };
+
+    fetch("/api/tracks.json")
+      .then(r => r.json())
+      .then(data => {
+        tracks = data;
+        if (latestState) updateView(latestState);
+      })
+      .catch(() => {});
+
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${location.host}/ws/tv`);
     let latestState = null;
@@ -98,27 +136,66 @@
       updateView(latestState);
     };
 
+    function formatRaceTime(secs) {
+      const s = Math.max(0, secs || 0);
+      const mins = Math.floor(s / 60);
+      const rem = (s - mins * 60).toFixed(2).padStart(5, "0");
+      return `${String(mins).padStart(2, "0")}:${rem}`;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
     function updateView(snap) {
-      const playing = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
+      const isPlayingAh = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
+      const isPlayingRacer = snap.lobby.phase === "Playing" && snap.game && snap.game.TopDownRacer;
+      const playing = Boolean(isPlayingAh || isPlayingRacer);
+
       document.getElementById("lobby-wrap").style.display = playing ? "none" : "flex";
       document.getElementById("arena-wrap").style.display = playing ? "flex" : "none";
 
-      if (playing) {
+      if (isPlayingAh) {
         const g = snap.game.AirHockey;
-        document.getElementById("left-label").textContent = g.left_name;
-        document.getElementById("right-label").textContent = g.right_name;
-        document.getElementById("score-label").textContent = `${g.score_left}  -  ${g.score_right}`;
         const secs = Math.max(0, Math.ceil(g.remaining_secs));
         const mm = String(Math.floor(secs / 60)).padStart(2, "0");
         const ss = String(secs % 60).padStart(2, "0");
-        document.getElementById("timer-label").textContent = `${mm}:${ss}`;
+        document.getElementById("hud").innerHTML = `
+          <span style="color:#22d3ee;">${escapeHtml(g.left_name)}</span>
+          <span>${g.score_left} &nbsp;-&nbsp; ${g.score_right}</span>
+          <span style="color:#fbbf24;">${mm}:${ss}</span>
+          <span style="color:#f43f5e;">${escapeHtml(g.right_name)}</span>`;
         drawRink(g);
+        return;
+      }
+
+      if (isPlayingRacer) {
+        const g = snap.game.TopDownRacer;
+        const track = tracks[g.track_id];
+        const trackTitle = track ? track.name : `Track ${g.track_id + 1}`;
+        const ranked = [...g.cars].sort((a, b) => a.placement - b.placement);
+        const pills = ranked.map(c => {
+          const hex = CAR_COLORS[c.color] || "#ef4444";
+          const detail = g.time_trial
+            ? (c.best_lap_secs ? `L${c.lap}/${g.total_laps} • Best ${formatRaceTime(c.best_lap_secs)}` : `Lap ${c.lap}/${g.total_laps}`)
+            : `P${c.placement} • L${c.lap}/${g.total_laps}`;
+          return `<span class="racer-pill"><span class="color-dot" style="background:${hex};width:14px;height:14px;"></span><span>${escapeHtml(c.name)}</span><span style="color:#94a3b8;">${detail}</span></span>`;
+        }).join("");
+        document.getElementById("hud").innerHTML = `
+          <span style="color:#fbbf24;">${escapeHtml(trackTitle)}</span>
+          <span>${formatRaceTime(g.race_elapsed_secs)}</span>
+          <div class="racer-pills">${pills}</div>`;
+        drawRacer(g, track);
         return;
       }
 
       if (snap.lobby.phase === "PostGame" && snap.outcome) {
         document.getElementById("qr-caption").textContent = "MATCH COMPLETE";
-        document.getElementById("qr-box").innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#0f172a;font-size:1.5rem;font-weight:800;text-align:center;padding:16px;">${snap.outcome.summary}</div>`;
+        document.getElementById("qr-box").innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#0f172a;font-size:1.35rem;font-weight:800;text-align:center;padding:16px;">${escapeHtml(snap.outcome.summary)}</div>`;
         document.getElementById("qr-url").textContent = "Host can return to Lobby";
         lastQrUrl = null;
       } else if (snap.qr_url) {
@@ -135,16 +212,49 @@
         lastQrUrl = null;
       }
 
+      const selGame = snap.lobby.selected_game;
+      const isRacer = selGame === "TopDownRacer";
+      document.getElementById("game-title").textContent = `Game: ${GAME_NAMES[selGame] || selGame}`;
+
       const plist = document.getElementById("player-list");
       plist.innerHTML = snap.lobby.players.length
-        ? snap.lobby.players.map(p => `<li><span>${p.name}</span><span class="pill">${p.role.toUpperCase()}</span></li>`).join("")
+        ? snap.lobby.players.map(p => {
+            const swatch = isRacer
+              ? `<span class="color-dot" style="background:${CAR_COLORS[p.car_color] || "#ef4444"};"></span>`
+              : "";
+            return `<li><span class="player-left">${swatch}<span>${escapeHtml(p.name)}</span></span><span class="pill">${p.role.toUpperCase()}</span></li>`;
+          }).join("")
         : `<li style="color:#64748b;">Waiting for Host to scan QR...</li>`;
 
+      const meta = (snap.lobby.available_games || []).find(g => g.id === selGame);
       const olist = document.getElementById("option-list");
       olist.innerHTML = Object.entries(snap.lobby.current_options).map(([k, v]) => {
-        const val = typeof v === "object" ? Object.values(v)[0] : v;
-        return `<div class="opt-line">${k}: <strong style="color:#fbbf24;">${val}</strong></div>`;
+        const rawVal = typeof v === "object" ? Object.values(v)[0] : v;
+        let label = k;
+        let displayVal = rawVal;
+        if (meta && meta.options) {
+          const spec = meta.options.find(o => o.key === k);
+          if (spec) {
+            label = spec.label;
+            if (spec.kind && spec.kind.Choice && spec.kind.Choice.options) {
+              displayVal = spec.kind.Choice.options[rawVal] ?? rawVal;
+            } else if (spec.kind && spec.kind.IntRange && spec.kind.IntRange.unit) {
+              displayVal = `${rawVal}${spec.kind.IntRange.unit}`;
+            }
+          }
+        }
+        return `<div class="opt-line">${escapeHtml(label)}: <strong style="color:#fbbf24;">${escapeHtml(displayVal)}</strong></div>`;
       }).join("");
+
+      const preview = document.getElementById("lobby-track-preview");
+      if (isRacer && tracks.length) {
+        const tid = snap.lobby.current_options.track_id?.Choice ?? 1;
+        const tr = tracks[tid] || tracks[0];
+        preview.style.display = "block";
+        drawTrackMinimap(preview, tr);
+      } else {
+        preview.style.display = "none";
+      }
 
       const st = document.getElementById("start-status");
       if (snap.lobby.start_block_reason) {
@@ -152,7 +262,265 @@
         st.textContent = snap.lobby.start_block_reason;
       } else {
         st.style.color = "#22c55e";
-        st.textContent = "Ready! Host can press Start Match.";
+        st.textContent = isRacer && snap.lobby.players.length === 1
+          ? "Ready! Host can start Time Trial."
+          : "Ready! Host can press Start Match.";
+      }
+    }
+
+    function drawTrackMinimap(canvas, track) {
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#0d261a";
+      ctx.fillRect(0, 0, w, h);
+      if (!track || !track.points || !track.points.length) return;
+
+      const scale = Math.min((w - 28) / 2.0, (h - 24) / 1.0);
+      const cx = w / 2, cy = h / 2;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+
+      ctx.beginPath();
+      track.points.forEach((p, idx) => {
+        const x = cx + p.x * scale, y = cy + p.y * scale;
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      ctx.strokeStyle = "#dc2626";
+      ctx.lineWidth = (track.road_half_width + track.curb_width) * 2 * scale;
+      ctx.stroke();
+
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = track.road_half_width * 2 * scale;
+      ctx.stroke();
+
+      // Start marker
+      const sp = track.points[track.start_index];
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath();
+      ctx.arc(cx + sp.x * scale, cy + sp.y * scale, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function buildOffscreenTrack(track, w, h) {
+      const off = document.createElement("canvas");
+      off.width = w;
+      off.height = h;
+      const ctx = off.getContext("2d");
+
+      // Mowed turf background
+      ctx.fillStyle = "#0f2e1d";
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = "#133824";
+      for (let x = 0; x < w; x += 64) {
+        ctx.fillRect(x, 0, 32, h);
+      }
+
+      if (!track || !track.points || !track.points.length) return off;
+
+      const scale = Math.min((w - 32) / 2.0, (h - 24) / 1.0);
+      const cx = w / 2, cy = h / 2;
+      const toX = x => cx + x * scale;
+      const toY = y => cy + y * scale;
+      const roadW = track.road_half_width * 2 * scale;
+      const curbW = (track.road_half_width + track.curb_width) * 2 * scale;
+
+      const traceLoop = () => {
+        ctx.beginPath();
+        track.points.forEach((p, i) => {
+          if (i === 0) ctx.moveTo(toX(p.x), toY(p.y));
+          else ctx.lineTo(toX(p.x), toY(p.y));
+        });
+        ctx.closePath();
+      };
+
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+
+      // Outer shadow rim
+      traceLoop();
+      ctx.strokeStyle = "#091b12";
+      ctx.lineWidth = curbW + 6;
+      ctx.stroke();
+
+      // White base curb + red dashed curb overlay
+      traceLoop();
+      ctx.strokeStyle = "#f1f5f9";
+      ctx.lineWidth = curbW;
+      ctx.stroke();
+
+      ctx.save();
+      traceLoop();
+      ctx.setLineDash([18, 18]);
+      ctx.strokeStyle = "#dc2626";
+      ctx.lineWidth = curbW;
+      ctx.stroke();
+      ctx.restore();
+
+      // Smooth asphalt road
+      traceLoop();
+      ctx.strokeStyle = "#263040";
+      ctx.lineWidth = roadW;
+      ctx.stroke();
+
+      // Subtle dashed racing centerline
+      ctx.save();
+      traceLoop();
+      ctx.setLineDash([12, 16]);
+      ctx.strokeStyle = "rgba(100, 116, 139, 0.55)";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      ctx.restore();
+
+      // Checkered start/finish line + direction arrow
+      const n = track.points.length;
+      const si = track.start_index;
+      const sp = track.points[si];
+      const prev = track.points[(si + n - 1) % n];
+      const next = track.points[(si + 1) % n];
+      const angle = Math.atan2(next.y - prev.y, next.x - prev.x);
+
+      ctx.save();
+      ctx.translate(toX(sp.x), toY(sp.y));
+      ctx.rotate(angle);
+      const checks = 8;
+      const cellH = roadW / checks;
+      for (let r = 0; r < 2; r++) {
+        for (let c = 0; c < checks; c++) {
+          ctx.fillStyle = (r + c) % 2 === 0 ? "#f8fafc" : "#0f172a";
+          ctx.fillRect(-7 + r * 7, -roadW / 2 + c * cellH, 7, cellH);
+        }
+      }
+      ctx.restore();
+
+      // Direction arrow just ahead of start line
+      const ai = (si + 5) % n;
+      const ap = track.points[ai];
+      const apPrev = track.points[(ai + n - 1) % n];
+      const apNext = track.points[(ai + 1) % n];
+      const aAngle = Math.atan2(apNext.y - apPrev.y, apNext.x - apPrev.x);
+      ctx.save();
+      ctx.translate(toX(ap.x), toY(ap.y));
+      ctx.rotate(aAngle);
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(-16, 0);
+      ctx.lineTo(18, 0);
+      ctx.moveTo(8, -8);
+      ctx.lineTo(18, 0);
+      ctx.lineTo(8, 8);
+      ctx.stroke();
+      ctx.restore();
+
+      return off;
+    }
+
+    function drawRacer(g, track) {
+      const canvas = document.getElementById("rink");
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext("2d");
+
+      if (!cachedTrackBg.canvas || cachedTrackBg.id !== g.track_id || cachedTrackBg.w !== w || cachedTrackBg.h !== h) {
+        cachedTrackBg = { id: g.track_id, w, h, canvas: buildOffscreenTrack(track, w, h) };
+      }
+      ctx.drawImage(cachedTrackBg.canvas, 0, 0);
+
+      const scale = Math.min((w - 32) / 2.0, (h - 24) / 1.0);
+      const cx = w / 2, cy = h / 2;
+      const halfL = 0.022 * scale;
+      const halfW = 0.012 * scale;
+
+      for (const car of g.cars) {
+        const px = cx + car.x * scale;
+        const py = cy + car.y * scale;
+        const bodyColor = CAR_COLORS[car.color] || "#ef4444";
+
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(car.heading);
+
+        // Off-track dust cloud
+        if (!car.on_track && Math.abs(car.speed) > 0.04) {
+          ctx.fillStyle = "rgba(163, 230, 53, 0.45)";
+          ctx.beginPath();
+          ctx.arc(-halfL - 6, 0, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Shadow
+        ctx.fillStyle = "rgba(2, 6, 23, 0.5)";
+        ctx.fillRect(-halfL + 2, -halfW + 3, halfL * 2, halfW * 2);
+
+        // 4 wheels
+        ctx.fillStyle = "#090d16";
+        ctx.fillRect(halfL * 0.28, -halfW - 2.5, halfL * 0.52, 4);
+        ctx.fillRect(halfL * 0.28, halfW - 1.5, halfL * 0.52, 4);
+        ctx.fillRect(-halfL * 0.80, -halfW - 2.5, halfL * 0.52, 4);
+        ctx.fillRect(-halfL * 0.80, halfW - 1.5, halfL * 0.52, 4);
+
+        // Car body
+        ctx.fillStyle = bodyColor;
+        ctx.beginPath();
+        ctx.roundRect(-halfL, -halfW, halfL * 2, halfW * 2, 4);
+        ctx.fill();
+
+        // Center stripe
+        ctx.fillStyle = car.color === "White" ? "#0f172a" : "rgba(248, 250, 252, 0.85)";
+        ctx.fillRect(-halfL * 0.85, -halfW * 0.2, halfL * 1.7, halfW * 0.4);
+
+        // Windshield
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(-halfL * 0.08, -halfW * 0.68, halfL * 0.56, halfW * 1.36);
+
+        // Headlights
+        ctx.fillStyle = "#fef08a";
+        ctx.fillRect(halfL - 3, -halfW * 0.7, 3, 3.5);
+        ctx.fillRect(halfL - 3, halfW * 0.7 - 3.5, 3, 3.5);
+
+        // Reverse/brake glow
+        if (car.speed < -0.02) {
+          ctx.fillStyle = "#ff3333";
+          ctx.fillRect(-halfL - 1, -halfW * 0.7, 3.5, 4);
+          ctx.fillRect(-halfL - 1, halfW * 0.7 - 4, 3.5, 4);
+        }
+        ctx.restore();
+      }
+
+      // Countdown light bar overlay
+      if (g.phase === "Countdown") {
+        const bw = 290, bh = 116;
+        const bx = (w - bw) / 2, by = 42;
+        ctx.fillStyle = "rgba(9, 13, 22, 0.88)";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 14);
+        ctx.fill();
+        ctx.stroke();
+
+        const count = Math.max(1, Math.min(3, Math.ceil(g.countdown_secs)));
+        const lit = 4 - count;
+        for (let i = 0; i < 3; i++) {
+          ctx.beginPath();
+          ctx.arc(bx + 68 + i * 77, by + 44, 21, 0, Math.PI * 2);
+          ctx.fillStyle = i < lit ? "#ef4444" : "#1e293b";
+          ctx.fill();
+          ctx.strokeStyle = "#475569";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "800 22px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`READY... ${count}`, w / 2, by + 98);
       }
     }
 
@@ -183,7 +551,6 @@
       ctx.lineWidth = 6;
       ctx.strokeRect(ox, oy, rw, rh);
 
-      // Centerline & faceoff circle
       ctx.strokeStyle = "#1e3a5f";
       ctx.lineWidth = 4;
       ctx.beginPath();
@@ -194,14 +561,12 @@
       ctx.arc(toX(0), toY(0), 0.16 * scale, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Goals
       const gh = 0.36 * scale;
       ctx.fillStyle = "#22d3ee";
       ctx.fillRect(ox - 4, toY(0) - gh / 2, 10, gh);
       ctx.fillStyle = "#f43f5e";
       ctx.fillRect(ox + rw - 6, toY(0) - gh / 2, 10, gh);
 
-      // Obstacles
       for (const o of g.obstacles) {
         ctx.save();
         ctx.translate(toX(o.x), toY(o.y));
@@ -227,7 +592,6 @@
         ctx.restore();
       }
 
-      // Mallets
       const mr = 0.072 * scale;
       for (const [mx, my, col, inner] of [
         [g.left_x, g.left_y, "#06b6d4", "#ecfeff"],
@@ -239,7 +603,6 @@
         ctx.beginPath(); ctx.arc(toX(mx), toY(my), mr * 0.45, 0, Math.PI * 2); ctx.fill();
       }
 
-      // Metallic puck
       ctx.fillStyle = "#cbd5e1";
       ctx.beginPath(); ctx.arc(toX(g.puck_x), toY(g.puck_y), 0.042 * scale, 0, Math.PI * 2); ctx.fill();
       ctx.strokeStyle = "#f8fafc";

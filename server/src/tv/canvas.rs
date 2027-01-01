@@ -120,7 +120,21 @@ impl Canvas {
     }
 
     pub fn fill_rotated_square(&mut self, cx: f32, cy: f32, half: f32, angle: f32, rgb: u32) {
-        let bound = half * 1.45 + 2.0;
+        self.fill_rotated_rect(cx, cy, half, half, angle, rgb, 1.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rotated_rect(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        half_len: f32,
+        half_wid: f32,
+        angle: f32,
+        rgb: u32,
+        alpha: f32,
+    ) {
+        let bound = (half_len * half_len + half_wid * half_wid).sqrt() + 2.0;
         let x0 = (cx - bound).floor().max(0.0) as i32;
         let y0 = (cy - bound).floor().max(0.0) as i32;
         let x1 = (cx + bound).ceil().min(self.width as f32) as i32;
@@ -133,13 +147,68 @@ impl Canvas {
                 let dx = px as f32 + 0.5 - cx;
                 let lx = dx * c - dy * s;
                 let ly = dx * s + dy * c;
-                let d = (lx.abs() - half).max(ly.abs() - half);
+                let d = (lx.abs() - half_len).max(ly.abs() - half_wid);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    self.blend_pixel(px, py, rgb, cov);
+                    self.blend_pixel(px, py, rgb, cov * alpha);
                 }
             }
         }
+    }
+
+    /// Draws an anti-aliased capsule (thick line segment with rounded endcaps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_capsule(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        radius: f32,
+        rgb: u32,
+        alpha: f32,
+    ) {
+        let min_x = (ax.min(bx) - radius - 1.5).floor().max(0.0) as i32;
+        let min_y = (ay.min(by) - radius - 1.5).floor().max(0.0) as i32;
+        let max_x = (ax.max(bx) + radius + 1.5).ceil().min(self.width as f32) as i32;
+        let max_y = (ay.max(by) + radius + 1.5).ceil().min(self.height as f32) as i32;
+
+        let abx = bx - ax;
+        let aby = by - ay;
+        let ab_len_sq = abx * abx + aby * aby;
+
+        for py in min_y..max_y {
+            let y = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let x = px as f32 + 0.5;
+                let t = if ab_len_sq > 1e-6 {
+                    (((x - ax) * abx + (y - ay) * aby) / ab_len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = ax + abx * t;
+                let cy = ay + aby * t;
+                let dist = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt();
+                let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, rgb, cov * alpha);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        width: f32,
+        rgb: u32,
+        alpha: f32,
+    ) {
+        self.fill_capsule(ax, ay, bx, by, (width * 0.5).max(0.5), rgb, alpha);
     }
 
     pub fn fill_rotated_triangle(&mut self, cx: f32, cy: f32, radius: f32, angle: f32, rgb: u32) {

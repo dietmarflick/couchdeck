@@ -20,6 +20,7 @@ pub fn build_router(runtime: AppRuntime) -> Router {
         .route("/tv", get(serve_tv_page))
         .route("/health", get(serve_health))
         .route("/api/qr.svg", get(serve_qr_svg))
+        .route("/api/tracks.json", get(serve_tracks_json))
         .route("/ws", get(ws_controller_upgrade))
         .route("/ws/tv", get(ws_tv_upgrade))
         .route("/{*path}", get(serve_static))
@@ -76,6 +77,10 @@ async fn serve_health(State(runtime): State<AppRuntime>) -> impl IntoResponse {
         "players": tv.lobby.players.len(),
         "selected_game": tv.lobby.selected_game.display_name(),
     }))
+}
+
+async fn serve_tracks_json() -> impl IntoResponse {
+    Json(protocol::tracks::all_tracks())
 }
 
 #[derive(Deserialize)]

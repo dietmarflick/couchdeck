@@ -1,9 +1,11 @@
+pub mod tracks;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Wire protocol version checked during WebSocket handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -34,17 +36,83 @@ pub enum Side {
     Right,
 }
 
-/// Registered minigames. Air Hockey is v1; Connect Four & Battleship can be
-/// implemented against the same `Minigame` trait without changing wire plumbing.
+/// Registered minigames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GameId {
     AirHockey,
+    TopDownRacer,
 }
 
 impl GameId {
     pub fn display_name(self) -> &'static str {
         match self {
             GameId::AirHockey => "Air Hockey",
+            GameId::TopDownRacer => "Top-Down Racer",
+        }
+    }
+}
+
+/// Unique selectable car colors for Top-Down Racer (and general player identity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CarColor {
+    Red,
+    Cyan,
+    Yellow,
+    Green,
+    Orange,
+    Magenta,
+    Purple,
+    White,
+}
+
+impl CarColor {
+    pub const ALL: [CarColor; 8] = [
+        CarColor::Red,
+        CarColor::Cyan,
+        CarColor::Yellow,
+        CarColor::Green,
+        CarColor::Orange,
+        CarColor::Magenta,
+        CarColor::Purple,
+        CarColor::White,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CarColor::Red => "Red",
+            CarColor::Cyan => "Cyan",
+            CarColor::Yellow => "Yellow",
+            CarColor::Green => "Green",
+            CarColor::Orange => "Orange",
+            CarColor::Magenta => "Magenta",
+            CarColor::Purple => "Purple",
+            CarColor::White => "White",
+        }
+    }
+
+    pub fn rgb_u32(self) -> u32 {
+        match self {
+            CarColor::Red => 0x00EF_4444,
+            CarColor::Cyan => 0x0006_B6D4,
+            CarColor::Yellow => 0x00FA_CC15,
+            CarColor::Green => 0x0022_C55E,
+            CarColor::Orange => 0x00F9_7316,
+            CarColor::Magenta => 0x00EC_4899,
+            CarColor::Purple => 0x00A8_55F7,
+            CarColor::White => 0x00F8_FAFC,
+        }
+    }
+
+    pub fn css_hex(self) -> &'static str {
+        match self {
+            CarColor::Red => "#ef4444",
+            CarColor::Cyan => "#06b6d4",
+            CarColor::Yellow => "#facc15",
+            CarColor::Green => "#22c55e",
+            CarColor::Orange => "#f97316",
+            CarColor::Magenta => "#ec4899",
+            CarColor::Purple => "#a855f7",
+            CarColor::White => "#f8fafc",
         }
     }
 }
@@ -64,6 +132,7 @@ pub struct PlayerInfo {
     pub role: PlayerRole,
     pub connected: bool,
     pub seat: Option<u8>,
+    pub car_color: CarColor,
 }
 
 /// Declarative pre-game option schema so the Host WASM UI renders settings
@@ -155,6 +224,10 @@ pub enum TouchLayoutSpec {
     AirHockeyPad {
         side: Side,
     },
+    TopDownRacerPad {
+        car_color: CarColor,
+        time_trial: bool,
+    },
     /// Reserved for future turn-based grid games (Connect Four, Battleship).
     GridTap {
         cols: u8,
@@ -185,6 +258,16 @@ pub struct AirHockeyInput {
     pub touching: bool,
 }
 
+/// Multi-touch Top-Down Racer controller sample:
+/// - `throttle` in `[-1.0..=1.0]` (>0 forward, <0 reverse, 0 coast/neutral)
+/// - `steer` in `[-1.0..=1.0]` (-1 full left, +1 full right, 0 straight)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TopDownRacerInput {
+    pub seq: u32,
+    pub throttle: f32,
+    pub steer: f32,
+}
+
 /// Discrete grid tap input for future board/party games.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridTapInput {
@@ -195,6 +278,7 @@ pub struct GridTapInput {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum GameInput {
     AirHockey(AirHockeyInput),
+    TopDownRacer(TopDownRacerInput),
     GridTap(GridTapInput),
 }
 
@@ -253,14 +337,75 @@ pub struct AirHockeyHudState {
     pub right_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RacePhase {
+    Countdown,
+    Racing,
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RacerCarSnapshot {
+    pub player_id: PlayerId,
+    pub name: String,
+    pub color: CarColor,
+    pub x: f32,
+    pub y: f32,
+    pub heading: f32,
+    pub speed: f32,
+    pub on_track: bool,
+    pub lap: u8,
+    pub finished: bool,
+    pub finish_time_secs: Option<f32>,
+    pub best_lap_secs: Option<f32>,
+    pub placement: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopDownRacerRenderState {
+    pub track_id: u8,
+    pub total_laps: u8,
+    pub time_trial: bool,
+    pub phase: RacePhase,
+    pub countdown_secs: f32,
+    pub race_elapsed_secs: f32,
+    pub cars: Vec<RacerCarSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RacerCarHudRow {
+    pub player_id: PlayerId,
+    pub name: String,
+    pub color: CarColor,
+    pub lap: u8,
+    pub placement: u8,
+    pub finished: bool,
+    pub finish_time_secs: Option<f32>,
+    pub best_lap_secs: Option<f32>,
+    pub current_lap_secs: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopDownRacerHudState {
+    pub track_name: String,
+    pub total_laps: u8,
+    pub time_trial: bool,
+    pub phase: RacePhase,
+    pub countdown_secs: f32,
+    pub race_elapsed_secs: f32,
+    pub cars: Vec<RacerCarHudRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GameHudSnapshot {
     AirHockey(AirHockeyHudState),
+    TopDownRacer(TopDownRacerHudState),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum GameRenderSnapshot {
     AirHockey(AirHockeyRenderState),
+    TopDownRacer(TopDownRacerRenderState),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +434,9 @@ pub enum ClientMessage {
     },
     SetName {
         name: String,
+    },
+    SetCarColor {
+        color: CarColor,
     },
     SelectGame {
         game_id: GameId,
@@ -345,6 +493,23 @@ mod tests {
             x: 0.75,
             y: 0.25,
             touching: true,
+        }));
+        let bytes = encode(&msg).expect("encode should succeed");
+        assert!(
+            bytes.len() <= 24,
+            "expected compact binary payload <= 24 bytes, got {} bytes",
+            bytes.len()
+        );
+        let decoded: ClientMessage = decode(&bytes).expect("decode should succeed");
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn top_down_racer_input_roundtrip_and_compact_size() {
+        let msg = ClientMessage::GameInput(GameInput::TopDownRacer(TopDownRacerInput {
+            seq: 99,
+            throttle: 0.85,
+            steer: -0.4,
         }));
         let bytes = encode(&msg).expect("encode should succeed");
         assert!(

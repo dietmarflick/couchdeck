@@ -179,12 +179,73 @@ impl WhooshChannel {
     }
 }
 
+/// Continuous engine hum + off-track gravel texture for Top-Down Racer.
+#[derive(Debug, Clone, Copy)]
+struct EngineChannel {
+    target_speed: f32,
+    smooth_speed: f32,
+    target_off_track: f32,
+    smooth_off_track: f32,
+    phase_a: f32,
+    phase_b: f32,
+    lp_state: f32,
+}
+
+impl EngineChannel {
+    fn new() -> Self {
+        Self {
+            target_speed: 0.0,
+            smooth_speed: 0.0,
+            target_off_track: 0.0,
+            smooth_off_track: 0.0,
+            phase_a: 0.0,
+            phase_b: 0.0,
+            lp_state: 0.0,
+        }
+    }
+
+    fn set_state(&mut self, speed: f32, off_track: f32) {
+        self.target_speed = speed.clamp(0.0, 1.0);
+        self.target_off_track = off_track.clamp(0.0, 1.0);
+    }
+
+    fn next_sample(&mut self, noise: f32) -> (f32, f32) {
+        let alpha = 1.0 - (-1.0 / (0.030 * SAMPLE_RATE)).exp();
+        self.smooth_speed += (self.target_speed - self.smooth_speed) * alpha;
+        self.smooth_off_track += (self.target_off_track - self.smooth_off_track) * alpha;
+
+        if self.smooth_speed < 0.01 && self.smooth_off_track < 0.01 {
+            return (0.0, 0.0);
+        }
+
+        // Warm 2-oscillator kart/rally engine purr rising from 58 Hz to 168 Hz
+        let f_a = 58.0 + self.smooth_speed * 110.0;
+        let f_b = f_a * 1.503;
+        self.phase_a = (self.phase_a + f_a / SAMPLE_RATE) % 1.0;
+        self.phase_b = (self.phase_b + f_b / SAMPLE_RATE) % 1.0;
+
+        let tri_a = 1.0 - 4.0 * (self.phase_a - 0.5).abs();
+        let saw_b = self.phase_b * 2.0 - 1.0;
+        let raw = tri_a * 0.55 + saw_b * 0.25 + noise * (0.28 * self.smooth_off_track);
+
+        // Gentle 1-pole lowpass softens harmonics so it sits nicely under SFX
+        let cutoff = 280.0 + self.smooth_speed * 620.0 + self.smooth_off_track * 400.0;
+        let lp_a = (TAU * cutoff / SAMPLE_RATE).clamp(0.01, 0.45);
+        self.lp_state += (raw - self.lp_state) * lp_a;
+
+        let gain = (self.smooth_speed * 0.14 + self.smooth_off_track * 0.08).clamp(0.0, 0.22);
+        let mono = self.lp_state * gain;
+        (mono, mono)
+    }
+}
+
 /// Pure-Rust real-time DSP synthesizer (zero heap allocations in `render_interleaved_i16`).
 pub struct SynthEngine {
     voices: [ModalVoice; MAX_VOICES],
     next_voice: usize,
     left_whoosh: WhooshChannel,
     right_whoosh: WhooshChannel,
+    engine: EngineChannel,
     rng_state: u32,
 }
 
@@ -201,6 +262,7 @@ impl SynthEngine {
             next_voice: 0,
             left_whoosh: WhooshChannel::new(-0.55),
             right_whoosh: WhooshChannel::new(0.55),
+            engine: EngineChannel::new(),
             rng_state: 0x1234_5678,
         }
     }
@@ -244,9 +306,38 @@ impl SynthEngine {
                 self.left_whoosh.set_speed(left_speed);
                 self.right_whoosh.set_speed(right_speed);
             }
+            AudioCommand::CountdownBeep { final_go } => {
+                if final_go {
+                    self.alloc_voice().trigger_chime(880.0, 0.0);
+                    self.alloc_voice().trigger_chime(1318.5, 0.0);
+                } else {
+                    self.alloc_voice().trigger_chime(440.0, 0.0);
+                }
+            }
+            AudioCommand::CarBump { intensity, pan } => {
+                let jitter = 0.92 + self.next_unit_f32() * 0.16;
+                let freq = (140.0 + intensity * 90.0) * jitter;
+                self.alloc_voice()
+                    .trigger_metallic(freq, intensity * 0.9, pan, 0.11);
+            }
+            AudioCommand::LapCompleted { final_lap } => {
+                if final_lap {
+                    self.alloc_voice().trigger_chime(587.33, -0.25);
+                    self.alloc_voice().trigger_chime(880.0, 0.25);
+                } else {
+                    self.alloc_voice().trigger_chime(523.25, 0.0);
+                }
+            }
+            AudioCommand::EngineHum {
+                total_speed,
+                off_track,
+            } => {
+                self.engine.set_state(total_speed, off_track);
+            }
             AudioCommand::SilenceContinuous => {
                 self.left_whoosh.set_speed(0.0);
                 self.right_whoosh.set_speed(0.0);
+                self.engine.set_state(0.0, 0.0);
             }
         }
     }
@@ -271,6 +362,9 @@ impl SynthEngine {
             let (wl2, wr2) = self.right_whoosh.next_sample(noise);
             l += wl2;
             r += wr2;
+            let (el, er) = self.engine.next_sample(noise);
+            l += el;
+            r += er;
 
             // Gentle soft limiter prevents digital harsh clipping on simultaneous hits.
             frame[0] = (l * 0.9).tanh();
@@ -367,5 +461,23 @@ mod tests {
             rms(&moving) > 0.01,
             "fast mallet movement should produce continuous whoosh energy"
         );
+    }
+
+    #[test]
+    fn racer_audio_cues_produce_bounded_signal() {
+        let mut synth = SynthEngine::new();
+        synth.handle_command(AudioCommand::CountdownBeep { final_go: true });
+        synth.handle_command(AudioCommand::CarBump {
+            intensity: 0.75,
+            pan: -0.2,
+        });
+        synth.handle_command(AudioCommand::EngineHum {
+            total_speed: 0.85,
+            off_track: 0.4,
+        });
+        let mut buf = vec![0.0_f32; 4096];
+        synth.render_stereo_f32(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(rms(&buf) > 0.02, "expected audible racing synth output");
     }
 }
