@@ -24,19 +24,18 @@ jobs:
     # Debian 11 (Bullseye, glibc 2.31) guarantees compatibility across
     # DietPi / Raspberry Pi OS 64-bit Bullseye, Bookworm, and Trixie.
     container:
-      image: debian:bullseye
+      image: rust:1-bullseye
 
     steps:
-      - name: Install build essentials & Rust toolchain (glibc 2.31)
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --target wasm32-unknown-unknown
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Update Rust stable & add wasm32 target (glibc 2.31)
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+          rustc --version
 
       - name: Cache Cargo dependencies
         uses: swatinem/rust-cache@v2
