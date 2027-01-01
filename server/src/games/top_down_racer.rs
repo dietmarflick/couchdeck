@@ -150,7 +150,9 @@ impl TopDownRacerGame {
         MinigameMetadata {
             id: GameId::TopDownRacer,
             name: "Top-Down Racer".into(),
-            description: "1-4 player top-down arcade racing across 9 single-screen tracks (1P = Time Trial).".into(),
+            description:
+                "1-4 player top-down arcade racing across 9 single-screen tracks (1P = Time Trial)."
+                    .into(),
             min_players: 1,
             max_players: 4,
             options: Self::option_schema_static(),
@@ -165,11 +167,7 @@ impl TopDownRacerGame {
             .enumerate()
             .map(|(i, c)| (i, c.sort_key()))
             .collect();
-        order.sort_by(|a, b| {
-            a.1 .0
-                .cmp(&b.1 .0)
-                .then_with(|| a.1 .1.total_cmp(&b.1 .1))
-        });
+        order.sort_by(|a, b| a.1 .0.cmp(&b.1 .0).then_with(|| a.1 .1.total_cmp(&b.1 .1)));
         for (rank, (idx, _)) in order.into_iter().enumerate() {
             self.cars[idx].placement = (rank + 1) as u8;
         }
@@ -228,8 +226,7 @@ impl TopDownRacerGame {
         let speed_abs = v_fwd.abs();
         let steer_authority = (speed_abs / 0.10).clamp(0.0, 1.0);
         let reverse_sign = if v_fwd < -0.015 { -1.0 } else { 1.0 };
-        car.heading = (car.heading
-            + steer * MAX_TURN_RATE * steer_authority * reverse_sign * dt)
+        car.heading = (car.heading + steer * MAX_TURN_RATE * steer_authority * reverse_sign * dt)
             .rem_euclid(TAU);
 
         // Target speed model ("set speed, forward or reverse", coasting when neutral)
@@ -536,7 +533,10 @@ impl Minigame for TopDownRacerGame {
     }
 
     fn handle_input(&mut self, player_id: PlayerId, input: GameInput) {
-        if let GameInput::TopDownRacer(TopDownRacerInput { throttle, steer, .. }) = input {
+        if let GameInput::TopDownRacer(TopDownRacerInput {
+            throttle, steer, ..
+        }) = input
+        {
             if let Some(car) = self.cars.iter_mut().find(|c| c.player_id == player_id) {
                 car.throttle = if throttle.is_finite() {
                     throttle.clamp(-1.0, 1.0)
@@ -582,7 +582,14 @@ impl Minigame for TopDownRacerGame {
         let total_laps = self.total_laps;
         let elapsed = self.race_elapsed_secs;
         for car in &mut self.cars {
-            Self::step_car(car, track, total_laps, elapsed, dt_secs, &mut out.audio_commands);
+            Self::step_car(
+                car,
+                track,
+                total_laps,
+                elapsed,
+                dt_secs,
+                &mut out.audio_commands,
+            );
         }
 
         if self.cars.len() > 1 {
@@ -836,7 +843,10 @@ mod tests {
             game.tick(1.0 / 120.0);
         }
         let fwd_speed = game.cars[0].signed_speed;
-        assert!(fwd_speed > 0.30, "car should accelerate forward, got {fwd_speed}");
+        assert!(
+            fwd_speed > 0.30,
+            "car should accelerate forward, got {fwd_speed}"
+        );
 
         // Release throttle (hold-to-drive spring-back) coasts smoothly toward 0
         game.handle_input(

@@ -1,18 +1,21 @@
 use crate::audio::AudioHandle;
 use crate::games::{AudioCommand, GameRegistry, Minigame};
 use crate::lobby::LobbyState;
-use crate::tv::TvSceneBuffer;
+use crate::tv::{TvSceneBuffer, TvWakeup};
 use protocol::{
     ClientMessage, GameInput, GameRenderSnapshot, LobbyPhase, MatchOutcome, PlayerId,
     ServerMessage, TouchLayoutSpec, TvViewSnapshot, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 
 pub const SIM_HZ: u32 = 120;
 pub const SIM_DT: f32 = 1.0 / SIM_HZ as f32;
+
+type StopCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct SessionCore {
     lobby: LobbyState,
@@ -27,18 +30,25 @@ struct SessionCore {
 pub struct AppRuntime {
     core: Arc<Mutex<SessionCore>>,
     tv_scene: Arc<RwLock<TvSceneBuffer>>,
+    tv_wakeup: Arc<TvWakeup>,
     tv_broadcast: broadcast::Sender<String>,
     audio: AudioHandle,
+    engine_running: Arc<AtomicBool>,
+    sim_wake: Arc<Notify>,
+    stop_requester: Arc<StdMutex<Option<StopCallback>>>,
 }
 
 impl AppRuntime {
-    pub fn new(base_url: String, audio: AudioHandle) -> (Self, Arc<RwLock<TvSceneBuffer>>) {
+    pub fn new(
+        base_url: String,
+        audio: AudioHandle,
+    ) -> (Self, Arc<RwLock<TvSceneBuffer>>, Arc<TvWakeup>) {
         let lobby = LobbyState::new();
-        let (qr_url, qr_caption) = lobby.active_qr(&base_url);
         let initial_tv = TvViewSnapshot {
+            engine_running: false,
             lobby: lobby.snapshot(),
-            qr_url,
-            qr_caption,
+            qr_url: None,
+            qr_caption: None,
             game: None,
             outcome: None,
         };
@@ -48,6 +58,7 @@ impl AppRuntime {
             updated_at: Instant::now(),
             sim_dt_secs: SIM_DT,
         }));
+        let tv_wakeup = Arc::new(TvWakeup::new());
         let (tv_broadcast, _) = broadcast::channel(32);
 
         let runtime = Self {
@@ -60,10 +71,59 @@ impl AppRuntime {
                 started_at: Instant::now(),
             })),
             tv_scene: Arc::clone(&tv_scene),
+            tv_wakeup: Arc::clone(&tv_wakeup),
             tv_broadcast,
             audio,
+            engine_running: Arc::new(AtomicBool::new(false)),
+            sim_wake: Arc::new(Notify::new()),
+            stop_requester: Arc::new(StdMutex::new(None)),
         };
-        (runtime, tv_scene)
+        (runtime, tv_scene, tv_wakeup)
+    }
+
+    pub fn set_stop_requester(&self, cb: StopCallback) {
+        if let Ok(mut guard) = self.stop_requester.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn is_engine_running(&self) -> bool {
+        self.engine_running.load(Ordering::Relaxed)
+    }
+
+    pub fn audio_handle(&self) -> AudioHandle {
+        self.audio.clone()
+    }
+
+    /// Resets the lobby with fresh QR tokens and marks the engine active.
+    pub async fn reset_for_start(&self) {
+        let mut core = self.core.lock().await;
+        core.lobby = LobbyState::new();
+        core.active_game = None;
+        core.last_outcome = None;
+        core.clients.clear();
+        core.started_at = Instant::now();
+        self.engine_running.store(true, Ordering::Relaxed);
+        self.publish_tv_locked(&core, None);
+    }
+
+    /// Transitions into 0% CPU standby, disconnecting active controllers and
+    /// notifying `/tv` browsers that the display is off.
+    pub async fn enter_standby(&self) {
+        self.engine_running.store(false, Ordering::Relaxed);
+        self.sim_wake.notify_waiters();
+        let mut core = self.core.lock().await;
+        core.active_game = None;
+        core.last_outcome = None;
+        self.audio.send(AudioCommand::SilenceContinuous);
+        for tx in core.clients.values() {
+            let _ = tx.send(ServerMessage::Error {
+                message: "Display turned off — CouchDeck is now in standby.".into(),
+            });
+        }
+        core.clients.clear();
+        core.lobby = LobbyState::new();
+        self.publish_tv_locked(&core, None);
     }
 
     pub async fn tokens_and_urls(&self) -> (String, String) {
@@ -89,6 +149,11 @@ impl AppRuntime {
         reconnect_id: Option<&str>,
         tx: mpsc::UnboundedSender<ServerMessage>,
     ) -> Result<PlayerId, String> {
+        if !self.is_engine_running() {
+            return Err(
+                "CouchDeck is currently in standby. Start it from the Admin page first.".into(),
+            );
+        }
         if protocol_version != PROTOCOL_VERSION {
             return Err(format!(
                 "Protocol version mismatch (client={}, server={})",
@@ -128,104 +193,132 @@ impl AppRuntime {
     }
 
     pub async fn handle_message(&self, player_id: PlayerId, msg: ClientMessage) {
-        let mut core = self.core.lock().await;
-        match msg {
-            ClientMessage::Hello { .. } => {}
-            ClientMessage::SetName { name } => match core.lobby.set_name(player_id, &name) {
-                Ok(()) => {
-                    self.broadcast_lobby_locked(&core);
-                    self.publish_tv_locked(&core, None);
-                }
-                Err(e) => Self::send_error(&core, player_id, e),
-            },
-            ClientMessage::SetCarColor { color } => {
-                match core.lobby.set_car_color(player_id, color) {
+        if !self.is_engine_running() {
+            return;
+        }
+
+        let mut trigger_stop = false;
+
+        {
+            let mut core = self.core.lock().await;
+            match msg {
+                ClientMessage::Hello { .. } => {}
+                ClientMessage::SetName { name } => match core.lobby.set_name(player_id, &name) {
                     Ok(()) => {
                         self.broadcast_lobby_locked(&core);
                         self.publish_tv_locked(&core, None);
                     }
                     Err(e) => Self::send_error(&core, player_id, e),
-                }
-            }
-            ClientMessage::SelectGame { game_id } => {
-                match core.lobby.select_game(player_id, game_id) {
-                    Ok(()) => {
-                        self.broadcast_lobby_locked(&core);
-                        self.publish_tv_locked(&core, None);
-                    }
-                    Err(e) => Self::send_error(&core, player_id, e),
-                }
-            }
-            ClientMessage::SetOption { key, value } => {
-                match core.lobby.set_option(player_id, key, value) {
-                    Ok(()) => {
-                        self.broadcast_lobby_locked(&core);
-                        self.publish_tv_locked(&core, None);
-                    }
-                    Err(e) => Self::send_error(&core, player_id, e),
-                }
-            }
-            ClientMessage::ToggleInviteQr { visible } => {
-                match core.lobby.toggle_invite_qr(player_id, visible) {
-                    Ok(()) => {
-                        self.broadcast_lobby_locked(&core);
-                        self.publish_tv_locked(&core, None);
-                    }
-                    Err(e) => Self::send_error(&core, player_id, e),
-                }
-            }
-            ClientMessage::StartGame => match core.lobby.start_game(player_id) {
-                Ok(slots) => {
-                    let game_id = core.lobby.selected_game;
-                    let mut game = GameRegistry::create(game_id);
-                    let opts = core.lobby.current_options.clone();
-                    match game.start(&slots, &opts) {
+                },
+                ClientMessage::SetCarColor { color } => {
+                    match core.lobby.set_car_color(player_id, color) {
                         Ok(()) => {
-                            let meta = game.metadata();
-                            for slot in &slots {
-                                if let Some(tx) = core.clients.get(&slot.id) {
-                                    let _ = tx.send(ServerMessage::GameStarted {
-                                        game_id,
-                                        layout: game.layout_for_seat(slot.seat),
-                                        hud_hint: meta.hud_hint.clone(),
-                                    });
-                                }
-                            }
-                            core.last_outcome = None;
-                            core.active_game = Some(game);
                             self.broadcast_lobby_locked(&core);
                             self.publish_tv_locked(&core, None);
                         }
-                        Err(e) => {
-                            core.lobby.phase = LobbyPhase::Lobby;
-                            Self::send_error(&core, player_id, e);
-                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
                     }
                 }
-                Err(e) => Self::send_error(&core, player_id, e),
-            },
-            ClientMessage::ReturnToLobby => match core.lobby.return_to_lobby(player_id) {
-                Ok(()) => {
-                    core.active_game = None;
-                    core.last_outcome = None;
-                    self.audio.send(AudioCommand::SilenceContinuous);
-                    self.broadcast_lobby_locked(&core);
-                    self.publish_tv_locked(&core, None);
+                ClientMessage::SelectGame { game_id } => {
+                    match core.lobby.select_game(player_id, game_id) {
+                        Ok(()) => {
+                            self.broadcast_lobby_locked(&core);
+                            self.publish_tv_locked(&core, None);
+                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
+                    }
                 }
-                Err(e) => Self::send_error(&core, player_id, e),
-            },
-            ClientMessage::GameInput(input) => {
-                if let Some(game) = core.active_game.as_mut() {
-                    game.handle_input(player_id, input);
+                ClientMessage::SetOption { key, value } => {
+                    match core.lobby.set_option(player_id, key, value) {
+                        Ok(()) => {
+                            self.broadcast_lobby_locked(&core);
+                            self.publish_tv_locked(&core, None);
+                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
+                    }
+                }
+                ClientMessage::ToggleInviteQr { visible } => {
+                    match core.lobby.toggle_invite_qr(player_id, visible) {
+                        Ok(()) => {
+                            self.broadcast_lobby_locked(&core);
+                            self.publish_tv_locked(&core, None);
+                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
+                    }
+                }
+                ClientMessage::StartGame => match core.lobby.start_game(player_id) {
+                    Ok(slots) => {
+                        let game_id = core.lobby.selected_game;
+                        let mut game = GameRegistry::create(game_id);
+                        let opts = core.lobby.current_options.clone();
+                        match game.start(&slots, &opts) {
+                            Ok(()) => {
+                                let meta = game.metadata();
+                                for slot in &slots {
+                                    if let Some(tx) = core.clients.get(&slot.id) {
+                                        let _ = tx.send(ServerMessage::GameStarted {
+                                            game_id,
+                                            layout: game.layout_for_seat(slot.seat),
+                                            hud_hint: meta.hud_hint.clone(),
+                                        });
+                                    }
+                                }
+                                core.last_outcome = None;
+                                core.active_game = Some(game);
+                                self.broadcast_lobby_locked(&core);
+                                self.publish_tv_locked(&core, None);
+                                self.sim_wake.notify_one();
+                            }
+                            Err(e) => {
+                                core.lobby.phase = LobbyPhase::Lobby;
+                                Self::send_error(&core, player_id, e);
+                            }
+                        }
+                    }
+                    Err(e) => Self::send_error(&core, player_id, e),
+                },
+                ClientMessage::ReturnToLobby => match core.lobby.return_to_lobby(player_id) {
+                    Ok(()) => {
+                        core.active_game = None;
+                        core.last_outcome = None;
+                        self.audio.send(AudioCommand::SilenceContinuous);
+                        self.broadcast_lobby_locked(&core);
+                        self.publish_tv_locked(&core, None);
+                    }
+                    Err(e) => Self::send_error(&core, player_id, e),
+                },
+                ClientMessage::StopEngine => {
+                    if core.lobby.host_id() == Some(player_id) {
+                        trigger_stop = true;
+                    } else {
+                        Self::send_error(
+                            &core,
+                            player_id,
+                            "Only the Host can turn off the display.".into(),
+                        );
+                    }
+                }
+                ClientMessage::GameInput(input) => {
+                    if let Some(game) = core.active_game.as_mut() {
+                        game.handle_input(player_id, input);
+                    }
+                }
+                ClientMessage::Ping { client_time_ms } => {
+                    let server_time_ms = core.started_at.elapsed().as_millis() as u32;
+                    if let Some(tx) = core.clients.get(&player_id) {
+                        let _ = tx.send(ServerMessage::Pong {
+                            client_time_ms,
+                            server_time_ms,
+                        });
+                    }
                 }
             }
-            ClientMessage::Ping { client_time_ms } => {
-                let server_time_ms = core.started_at.elapsed().as_millis() as u32;
-                if let Some(tx) = core.clients.get(&player_id) {
-                    let _ = tx.send(ServerMessage::Pong {
-                        client_time_ms,
-                        server_time_ms,
-                    });
+        }
+
+        if trigger_stop {
+            if let Ok(guard) = self.stop_requester.lock() {
+                if let Some(cb) = guard.as_ref() {
+                    cb();
                 }
             }
         }
@@ -234,6 +327,9 @@ impl AppRuntime {
     pub async fn handle_disconnect(&self, player_id: PlayerId) {
         let mut core = self.core.lock().await;
         core.clients.remove(&player_id);
+        if !self.is_engine_running() {
+            return;
+        }
         core.lobby.disconnect(player_id);
         if core.lobby.phase == LobbyPhase::AwaitingHost {
             core.active_game = None;
@@ -244,61 +340,76 @@ impl AppRuntime {
     }
 
     /// Spawns the authoritative 120 Hz fixed-timestep simulation loop.
+    /// Sleeps with 0% CPU on `sim_wake` whenever no match is actively playing!
     pub fn spawn_sim_loop(&self) -> tokio::task::JoinHandle<()> {
         let runtime = self.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_micros(8_333));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut tick_count: u64 = 0;
 
-            loop {
-                ticker.tick().await;
-                tick_count = tick_count.wrapping_add(1);
-
-                let mut core = runtime.core.lock().await;
-                if core.lobby.phase != LobbyPhase::Playing {
-                    continue;
-                }
-
-                let (prev_render, tick_out, hud_snap, finished_outcome) = {
-                    let Some(game) = core.active_game.as_mut() else {
+            while runtime.is_engine_running() {
+                // Sleep cleanly while in Lobby / AwaitingHost / PostGame (0% CPU)
+                {
+                    let core = runtime.core.lock().await;
+                    if core.lobby.phase != LobbyPhase::Playing {
+                        drop(core);
+                        runtime.sim_wake.notified().await;
                         continue;
+                    }
+                }
+
+                let mut ticker = tokio::time::interval(Duration::from_micros(8_333));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    ticker.tick().await;
+                    if !runtime.is_engine_running() {
+                        return;
+                    }
+                    tick_count = tick_count.wrapping_add(1);
+
+                    let mut core = runtime.core.lock().await;
+                    if core.lobby.phase != LobbyPhase::Playing {
+                        break;
+                    }
+
+                    let (prev_render, tick_out, hud_snap) = {
+                        let Some(game) = core.active_game.as_mut() else {
+                            break;
+                        };
+                        let prev = game.render_snapshot();
+                        let out = game.tick(SIM_DT);
+                        let hud = if tick_count.is_multiple_of(8) {
+                            Some(game.hud_snapshot())
+                        } else {
+                            None
+                        };
+                        (prev, out, hud)
                     };
-                    let prev = game.render_snapshot();
-                    let out = game.tick(SIM_DT);
-                    let hud = if tick_count.is_multiple_of(8) {
-                        Some(game.hud_snapshot())
+
+                    for cmd in tick_out.audio_commands {
+                        runtime.audio.send(cmd);
+                    }
+
+                    if let Some(hud) = hud_snap {
+                        for tx in core.clients.values() {
+                            let _ = tx.send(ServerMessage::GameHudUpdate(hud.clone()));
+                        }
+                    }
+
+                    if let Some(outcome) = tick_out.finished {
+                        core.lobby.finish_game();
+                        core.last_outcome = Some(outcome.clone());
+                        for tx in core.clients.values() {
+                            let _ = tx.send(ServerMessage::MatchEnded(outcome.clone()));
+                        }
+                        runtime.broadcast_lobby_locked(&core);
+                        runtime.publish_tv_locked(&core, Some(prev_render));
+                        break;
                     } else {
-                        None
-                    };
-                    (prev, out, hud, None::<MatchOutcome>)
-                };
-                let _ = finished_outcome;
-
-                for cmd in tick_out.audio_commands {
-                    runtime.audio.send(cmd);
-                }
-
-                if let Some(hud) = hud_snap {
-                    for tx in core.clients.values() {
-                        let _ = tx.send(ServerMessage::GameHudUpdate(hud.clone()));
-                    }
-                }
-
-                if let Some(outcome) = tick_out.finished {
-                    core.lobby.finish_game();
-                    core.last_outcome = Some(outcome.clone());
-                    for tx in core.clients.values() {
-                        let _ = tx.send(ServerMessage::MatchEnded(outcome.clone()));
-                    }
-                    runtime.broadcast_lobby_locked(&core);
-                    runtime.publish_tv_locked(&core, Some(prev_render));
-                } else {
-                    // Always update native TV double buffer at 120 Hz for silky 60 Hz interpolation.
-                    runtime.publish_tv_native_only(&core, Some(prev_render));
-                    // Push /ws/tv browser preview at 60 Hz (every 2nd tick) for silky desktop/WSL2 rendering.
-                    if tick_count.is_multiple_of(2) {
-                        runtime.broadcast_tv_json_locked();
+                        runtime.publish_tv_native_only(&core, Some(prev_render));
+                        if tick_count.is_multiple_of(2) {
+                            runtime.broadcast_tv_json_locked();
+                        }
                     }
                 }
             }
@@ -319,19 +430,36 @@ impl AppRuntime {
     }
 
     fn publish_tv_native_only(&self, core: &SessionCore, prev_game: Option<GameRenderSnapshot>) {
-        let (qr_url, qr_caption) = core.lobby.active_qr(&core.base_url);
+        let running = self.is_engine_running();
+        let (qr_url, qr_caption) = if running {
+            core.lobby.active_qr(&core.base_url)
+        } else {
+            (None, None)
+        };
         let snap = TvViewSnapshot {
+            engine_running: running,
             lobby: core.lobby.snapshot(),
             qr_url,
             qr_caption,
-            game: core.active_game.as_ref().map(|g| g.render_snapshot()),
-            outcome: core.last_outcome.clone(),
+            game: if running {
+                core.active_game.as_ref().map(|g| g.render_snapshot())
+            } else {
+                None
+            },
+            outcome: if running {
+                core.last_outcome.clone()
+            } else {
+                None
+            },
         };
-        let mut guard = self.tv_scene.write().unwrap();
-        guard.prev_game = prev_game;
-        guard.curr = snap;
-        guard.updated_at = Instant::now();
-        guard.sim_dt_secs = SIM_DT;
+        {
+            let mut guard = self.tv_scene.write().unwrap();
+            guard.prev_game = prev_game;
+            guard.curr = snap;
+            guard.updated_at = Instant::now();
+            guard.sim_dt_secs = SIM_DT;
+        }
+        self.tv_wakeup.notify();
     }
 
     fn broadcast_tv_json_locked(&self) {

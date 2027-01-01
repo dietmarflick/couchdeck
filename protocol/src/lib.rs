@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Wire protocol version checked during WebSocket handshake.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -418,6 +418,7 @@ pub struct MatchOutcome {
 /// DRM/KMS TV renderer).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TvViewSnapshot {
+    pub engine_running: bool,
     pub lobby: LobbySnapshot,
     pub qr_url: Option<String>,
     pub qr_caption: Option<String>,
@@ -450,6 +451,8 @@ pub enum ClientMessage {
     },
     StartGame,
     ReturnToLobby,
+    /// Host-only command to stop the game engine & turn off HDMI display (0% CPU standby).
+    StopEngine,
     GameInput(GameInput),
     Ping {
         client_time_ms: u32,

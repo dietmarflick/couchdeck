@@ -17,12 +17,45 @@ use protocol::{
     PlayerRole, RacePhase, TopDownRacerRenderState, TvViewSnapshot,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const LOGICAL_W: usize = 1280;
 pub const LOGICAL_H: usize = 720;
+
+/// Event-driven wakeup signal for the DRM/KMS TV thread so idle Lobby/QR screens
+/// only redraw on state changes (~0% CPU) instead of rasterizing 60 times/sec.
+#[derive(Default)]
+pub struct TvWakeup {
+    version: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl TvWakeup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        let mut v = self.version.lock().unwrap();
+        *v = v.wrapping_add(1);
+        self.cvar.notify_all();
+    }
+
+    pub fn current(&self) -> u64 {
+        *self.version.lock().unwrap()
+    }
+
+    pub fn wait_for_change(&self, last_seen: u64, timeout: Duration) -> u64 {
+        let guard = self.version.lock().unwrap();
+        if *guard != last_seen {
+            return *guard;
+        }
+        let (guard, _) = self.cvar.wait_timeout(guard, timeout).unwrap();
+        *guard
+    }
+}
 
 pub trait TvBackend: Send {
     fn name(&self) -> &'static str;
@@ -32,6 +65,8 @@ pub trait TvBackend: Send {
         height: usize,
         pixels: &[u32],
     ) -> Result<(), String>;
+    /// Disables HDMI output (DPMS/CRTC off) when entering standby.
+    fn power_off(&mut self) {}
 }
 
 /// Headless in-memory framebuffer backend (used for `--headless`, tests, WSL2,
@@ -217,7 +252,9 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     canvas.draw_text("OPTIONS:", 645, 412, 3, 0x0038_BDF8);
     for (idx, (k, v)) in snap.lobby.current_options.iter().enumerate() {
         let y = 452 + (idx as i32) * 32;
-        let (label, val_str) = if let Some(spec) = meta.and_then(|m| m.options.iter().find(|o| &o.key == k)) {
+        let (label, val_str) = if let Some(spec) =
+            meta.and_then(|m| m.options.iter().find(|o| &o.key == k))
+        {
             let pretty = match (&spec.kind, v) {
                 (protocol::GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(c)) => {
                     options
@@ -643,7 +680,15 @@ fn render_top_down_racer(
         }
 
         // Main colored car chassis
-        canvas.fill_rotated_rect(px, py, half_l, half_w, car.heading, car.color.rgb_u32(), 1.0);
+        canvas.fill_rotated_rect(
+            px,
+            py,
+            half_l,
+            half_w,
+            car.heading,
+            car.color.rgb_u32(),
+            1.0,
+        );
 
         // Center racing stripe
         let stripe_col = if car.color == protocol::CarColor::White {
@@ -651,7 +696,15 @@ fn render_top_down_racer(
         } else {
             0x00F8_FAFC
         };
-        canvas.fill_rotated_rect(px, py, half_l * 0.85, half_w * 0.22, car.heading, stripe_col, 0.85);
+        canvas.fill_rotated_rect(
+            px,
+            py,
+            half_l * 0.85,
+            half_w * 0.22,
+            car.heading,
+            stripe_col,
+            0.85,
+        );
 
         // Dark tinted windshield slightly forward of center (makes heading unmistakable!)
         let ws_x = px + c * (half_l * 0.18);
@@ -737,45 +790,106 @@ fn render_post_game(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     );
 }
 
+pub fn power_off_hdmi_standby(headless: bool, drm_device: Option<&str>) {
+    if headless {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        drm::DrmBackend::power_off_standby(drm_device);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = drm_device;
+    }
+}
+
+/// Spawns the native DRM/KMS TV render thread when not running headless.
+///
+/// - In `--headless` mode, returns `None` immediately (zero CPU overhead, since
+///   `/tv` renders directly in the browser from `/ws/tv` JSON).
+/// - On DRM/KMS, sleeps on `wakeup` whenever not actively playing (redrawing only
+///   when lobby/QR state changes), and runs at smooth 60 Hz during active matches.
+/// - When `power_off_on_stop` is true on shutdown, powers off HDMI (CRTC/DPMS off).
 pub fn spawn_tv_thread(
     headless: bool,
     drm_device: Option<String>,
     scene: Arc<RwLock<TvSceneBuffer>>,
+    wakeup: Arc<TvWakeup>,
     running: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::Builder::new()
+    power_off_on_stop: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    if headless {
+        tracing::info!("TV output using headless mode (--headless; /tv renders in browser)");
+        return None;
+    }
+
+    let handle = thread::Builder::new()
         .name("couchdeck-tv-render".into())
         .spawn(move || {
-            let mut backend = create_tv_backend(headless, drm_device.as_deref());
+            let mut backend = create_tv_backend(false, drm_device.as_deref());
+            if backend.name() == "headless" {
+                tracing::info!(
+                    "No DRM/KMS display active; pausing native TV rasterizer (/tv remains live)"
+                );
+                while running.load(Ordering::Relaxed) {
+                    let cur = wakeup.current();
+                    let _ = wakeup.wait_for_change(cur, Duration::from_secs(1));
+                }
+                return;
+            }
+
             let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
             let mut track_cache = TrackSurfaceCache::default();
             let frame_duration = Duration::from_micros(16_667); // 60 Hz
+            let mut last_rendered_version: Option<u64> = None;
 
             tracing::info!("TV render loop started (backend={})", backend.name());
 
             while running.load(Ordering::Relaxed) {
                 let frame_start = Instant::now();
+                let current_version = wakeup.current();
                 let snapshot = { scene.read().unwrap().clone() };
-                let elapsed = snapshot.updated_at.elapsed().as_secs_f32();
-                let alpha = if snapshot.sim_dt_secs > 1e-6 {
-                    (elapsed / snapshot.sim_dt_secs).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                let is_playing = snapshot.curr.lobby.phase == LobbyPhase::Playing;
 
-                render_scene_with_cache(&mut canvas, &snapshot, alpha, &mut track_cache);
-                if let Err(err) = backend.present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels) {
-                    tracing::warn!("TV present error ({}); switching to headless backend", err);
-                    backend = Box::new(HeadlessBackend::new());
+                if is_playing || last_rendered_version != Some(current_version) {
+                    let elapsed = snapshot.updated_at.elapsed().as_secs_f32();
+                    let alpha = if is_playing && snapshot.sim_dt_secs > 1e-6 {
+                        (elapsed / snapshot.sim_dt_secs).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+
+                    render_scene_with_cache(&mut canvas, &snapshot, alpha, &mut track_cache);
+                    if let Err(err) = backend.present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels)
+                    {
+                        tracing::warn!("TV present error ({}); stopping native DRM presenter", err);
+                        break;
+                    }
+                    last_rendered_version = Some(current_version);
                 }
 
-                let spent = frame_start.elapsed();
-                if let Some(remaining) = frame_duration.checked_sub(spent) {
-                    thread::sleep(remaining);
+                if is_playing {
+                    let spent = frame_start.elapsed();
+                    if let Some(remaining) = frame_duration.checked_sub(spent) {
+                        thread::sleep(remaining);
+                    }
+                } else {
+                    // Event-driven sleep while showing static Lobby/QR/PostGame screen (~0% CPU)
+                    let _ = wakeup.wait_for_change(current_version, Duration::from_millis(500));
                 }
             }
+
+            if power_off_on_stop.load(Ordering::Relaxed) {
+                backend.power_off();
+                tracing::info!("TV render thread stopped and HDMI display powered off");
+            } else {
+                tracing::info!("TV render thread stopped");
+            }
         })
-        .expect("failed to spawn TV render thread")
+        .expect("failed to spawn TV render thread");
+
+    Some(handle)
 }
 
 #[cfg(test)]
@@ -793,6 +907,7 @@ mod tests {
         let scene = TvSceneBuffer {
             prev_game: None,
             curr: TvViewSnapshot {
+                engine_running: true,
                 lobby: lobby.snapshot(),
                 qr_url,
                 qr_caption,
@@ -862,6 +977,7 @@ mod tests {
         let mut scene = TvSceneBuffer {
             prev_game: None,
             curr: TvViewSnapshot {
+                engine_running: true,
                 lobby: lobby.snapshot(),
                 qr_url,
                 qr_caption,
@@ -876,7 +992,9 @@ mod tests {
         let mut cache = TrackSurfaceCache::default();
         render_scene_with_cache(&mut canvas, &scene, 0.5, &mut cache);
         assert!(
-            canvas.pixels.contains(&protocol::CarColor::Yellow.rgb_u32()),
+            canvas
+                .pixels
+                .contains(&protocol::CarColor::Yellow.rgb_u32()),
             "expected player car color swatch in Top-Down Racer lobby"
         );
 
@@ -891,7 +1009,9 @@ mod tests {
             "expected asphalt pixels in Top-Down Racer frame"
         );
         assert!(
-            canvas.pixels.contains(&protocol::CarColor::Yellow.rgb_u32()),
+            canvas
+                .pixels
+                .contains(&protocol::CarColor::Yellow.rgb_u32()),
             "expected yellow car pixels in Top-Down Racer frame"
         );
     }

@@ -26,6 +26,7 @@ struct ControllerState {
     hud_hint: String,
     outcome: Option<MatchOutcome>,
     error_banner: Option<String>,
+    confirm_stop_engine: bool,
     // Air Hockey touch state (coalesced & flushed on rAF)
     active_pointer_id: Option<i32>,
     touch_x: f32,
@@ -101,6 +102,7 @@ pub fn start() -> Result<(), JsValue> {
         hud_hint: String::new(),
         outcome: None,
         error_banner: None,
+        confirm_stop_engine: false,
         active_pointer_id: None,
         touch_x: 0.5,
         touch_y: 0.5,
@@ -152,13 +154,18 @@ pub fn start() -> Result<(), JsValue> {
     // onclose
     {
         let cb = Closure::<dyn FnMut()>::new(move || {
+            trigger_unlock_orientation();
             if let Ok(win) = window() {
                 if let Ok(doc) = document(&win) {
-                    render_static_message(
-                        &doc,
-                        "Disconnected",
-                        "Connection to CouchDeck closed. Reload or scan the TV QR code again.",
-                    );
+                    if let Some(root) = doc.get_element_by_id("app") {
+                        root.set_inner_html(
+                            "<section class=\"card\">\
+                               <h1 class=\"title\">COUCHDECK</h1>\
+                               <p class=\"hint\">Disconnected or display turned off (standby).</p>\
+                               <a class=\"btn btn-secondary\" style=\"text-align:center;text-decoration:none;\" href=\"/\">Open Control Panel</a>\
+                             </section>",
+                        );
+                    }
                 }
             }
         });
@@ -204,6 +211,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 }
                 st.lobby = Some(lobby);
                 st.error_banner = None;
+                st.confirm_stop_engine = false;
             }
             ServerMessage::GameStarted {
                 layout, hud_hint, ..
@@ -474,10 +482,7 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
             }
             btn.set_class_name(&cls);
             btn.set_disabled(taken_by_other);
-            let _ = btn.set_attribute(
-                "style",
-                &format!("background:{};", color.css_hex()),
-            );
+            let _ = btn.set_attribute("style", &format!("background:{};", color.css_hex()));
             let _ = btn.set_attribute("title", color.label());
 
             if is_mine {
@@ -774,6 +779,9 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
             cb.forget();
         }
         let _ = card.append_child(&start_btn);
+
+        // Host "Turn Off Display (Sleep)" button with 2-tap safety confirmation
+        append_host_sleep_button(doc, &card, state);
     } else {
         let note = doc.create_element("p").unwrap();
         note.set_class_name("hint");
@@ -1142,10 +1150,7 @@ fn compute_racer_steer(canvas: &HtmlCanvasElement, client_x: f64) -> f32 {
     map_with_deadzone_and_gain(raw, STEER_DEADZONE, 1.22)
 }
 
-fn attach_racer_pointer_handlers(
-    canvas: &HtmlCanvasElement,
-    state: &Rc<RefCell<ControllerState>>,
-) {
+fn attach_racer_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<ControllerState>>) {
     // pointerdown: assign to left throttle zone or right steering zone independently
     {
         let state = Rc::clone(state);
@@ -1319,7 +1324,11 @@ fn draw_racer_pad(
 
     ctx.set_fill_style_str("#111930");
     ctx.fill_rect(lx, ly, lw, lh);
-    ctx.set_stroke_style_str(if throttle_active { "#38bdf8" } else { "#263656" });
+    ctx.set_stroke_style_str(if throttle_active {
+        "#38bdf8"
+    } else {
+        "#263656"
+    });
     ctx.set_line_width(3.0);
     ctx.stroke_rect(lx, ly, lw, lh);
 
@@ -1442,7 +1451,11 @@ fn draw_racer_pad(
         ctx.set_font("600 13px system-ui, sans-serif");
         ctx.set_text_align("center");
         ctx.set_fill_style_str("#fbbf24");
-        let _ = ctx.fill_text("Rotate phone sideways for best control", r_cx, ry + rh - 14.0);
+        let _ = ctx.fill_text(
+            "Rotate phone sideways for best control",
+            r_cx,
+            ry + rh - 14.0,
+        );
     }
 }
 
@@ -1543,13 +1556,16 @@ fn render_post_game(doc: &Document, root: &Element, state: &Rc<RefCell<Controlle
         let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
         btn.set_class_name("btn btn-primary");
         btn.set_text_content(Some("Back to Lobby"));
-        let state = Rc::clone(state);
+        let btn_state = Rc::clone(state);
         let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-            state.borrow().send(&ClientMessage::ReturnToLobby);
+            btn_state.borrow().send(&ClientMessage::ReturnToLobby);
         });
         let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
         cb.forget();
         let _ = card.append_child(&btn);
+
+        // Allow Host to also turn off display directly from post-game screen
+        append_host_sleep_button(doc, &card, state);
     } else {
         let p = doc.create_element("p").unwrap();
         p.set_class_name("hint");
@@ -1558,6 +1574,42 @@ fn render_post_game(doc: &Document, root: &Element, state: &Rc<RefCell<Controlle
     }
 
     let _ = root.append_child(&card);
+}
+
+fn append_host_sleep_button(doc: &Document, card: &Element, state: &Rc<RefCell<ControllerState>>) {
+    let confirmed = state.borrow().confirm_stop_engine;
+    let sleep_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    sleep_btn.set_class_name(if confirmed {
+        "btn btn-danger"
+    } else {
+        "btn btn-sleep"
+    });
+    sleep_btn.set_text_content(Some(if confirmed {
+        "Tap Again to Turn Off Display"
+    } else {
+        "Turn Off Display (Sleep)"
+    }));
+
+    let state = Rc::clone(state);
+    let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+        let should_stop = {
+            let mut st = state.borrow_mut();
+            if st.confirm_stop_engine {
+                st.confirm_stop_engine = false;
+                st.send(&ClientMessage::StopEngine);
+                true
+            } else {
+                st.confirm_stop_engine = true;
+                false
+            }
+        };
+        if !should_stop {
+            render_app(&state);
+        }
+    });
+    let _ = sleep_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+    cb.forget();
+    let _ = card.append_child(&sleep_btn);
 }
 
 fn render_static_message(doc: &Document, title: &str, body: &str) {

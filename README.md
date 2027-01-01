@@ -8,15 +8,18 @@ All static assets — including the Rust-compiled WebAssembly mobile controller,
 
 ## Quick Start on Raspberry Pi 3+ (64-bit)
 
-### Run latest release directly (cached)
-```sh
-curl -fsSL https://raw.githubusercontent.com/dietmarflick/couchdeck/main/run.sh | sh
-```
-
-### Install latest release binary
+### Install & Setup Raspberry Pi Systemd Service (or Update to Latest Release)
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dietmarflick/couchdeck/main/install.sh | sh
-couchdeck
+```
+- **First run**: downloads the latest verified `aarch64` release from GitHub Releases, prompts for your **master password** (stored as a salted SHA-256 hash in `/etc/couchdeck/couchdeck.env`), configures a dedicated `couchdeck` service user (`video`, `render`, `audio`), enables `couchdeck.service` on boot, and starts it in **0% CPU Standby mode** (HDMI output powered off).
+- **Updates**: re-running the exact same command downloads the latest release, **preserves** your existing password and settings in `/etc/couchdeck/couchdeck.env`, and restarts `couchdeck.service`.
+- **Day-to-day use (zero SSH)**: open `http://<raspberry-pi-ip>:8811/` in your phone or laptop browser, unlock with your master password, and tap **Start Engine & Turn On Display**. When finished, either stop from the browser portal or tap **Turn Off Display (Sleep)** directly on the Host phone!
+- Pass `--no-service` (or `COUCHDECK_NO_SERVICE=1`) if you only want the standalone binary without systemd.
+
+### Run latest release directly (one-off, no service)
+```sh
+curl -fsSL https://raw.githubusercontent.com/dietmarflick/couchdeck/main/run.sh | sh
 ```
 
 ### Raspberry Pi SSH / Permissions Notes
@@ -126,10 +129,19 @@ Because WSL2 does not expose HDMI DRM/KMS directly, run in `--headless` mode and
 
 ```text
 couchdeck [OPTIONS]
-  --bind <IP>           Bind address (default: 0.0.0.0)
-  --port <PORT>         HTTP/WebSocket port (default: 8811)
-  --host-ip <IP>        Override LAN IP embedded in QR codes
-  --headless            Skip DRM/KMS and use headless framebuffer backend
-  --drm-device <PATH>   Explicit DRM device path (e.g. /dev/dri/card0)
-  --no-audio            Disable ALSA audio output (use silent null sink)
+  --bind <IP>                   Bind address (default: 0.0.0.0)
+  --port <PORT>                 HTTP/WebSocket port (default: 8811)
+  --host-ip <IP>                Override auto-detected LAN IP embedded in QR codes
+  --headless                    Skip DRM/KMS and use browser /tv view only
+  --drm-device <PATH>           Explicit DRM device path (e.g. /dev/dri/card0)
+  --no-audio                    Disable ALSA audio output
+  --standby                     Start in 0% CPU standby (HDMI & engine off until started via /)
+  --admin-password <PASS>       Master password for the browser control portal (/)
+  --admin-password-hash <HASH>  Salted SHA-256 hash (sha256:<salt>:<hex>) for /
 ```
+
+### Testing Standby & Admin Portal Locally (WSL2)
+```bash
+./target/release/couchdeck --headless --standby --admin-password secret
+```
+Open `http://localhost:8811/` to unlock and start/stop the engine, and `http://localhost:8811/tv` in another tab to watch the TV switch between Standby and live Lobby/Games!
