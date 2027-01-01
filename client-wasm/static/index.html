@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0f1e" />
+  <title>CouchDeck Controller</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <main id="app">
+    <section class="card">
+      <h1 class="title">COUCHDECK</h1>
+      <p class="hint">Loading WebAssembly controller...</p>
+    </section>
+  </main>
+  <script type="module">
+    let wakeLockSentinel = null;
+
+    // Invoked on user gesture from WASM ("Enter Lobby" / "Start Match").
+    window.__couchdeckEnterImmersive = async () => {
+      try {
+        const el = document.documentElement;
+        if (!document.fullscreenElement) {
+          if (el.requestFullscreen) {
+            await el.requestFullscreen();
+          } else if (el.webkitRequestFullscreen) {
+            el.webkitRequestFullscreen();
+          }
+        }
+      } catch (_) {}
+
+      try {
+        if ("wakeLock" in navigator && !wakeLockSentinel) {
+          wakeLockSentinel = await navigator.wakeLock.request("screen");
+          wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
+        }
+      } catch (_) {
+        // Screen Wake Lock requires a Secure Context (HTTPS / localhost); ignore on plain LAN HTTP.
+      }
+    };
+
+    try {
+      const mod = await import("/pkg/couchdeck_client.js");
+      await mod.default();
+    } catch (err) {
+      document.getElementById("app").innerHTML = `
+        <section class="card">
+          <h1 class="title">COUCHDECK</h1>
+          <p class="error-banner">WASM bundle not found (/pkg/couchdeck_client.js).</p>
+          <p class="hint">Run <code>./scripts/build-release.sh</code> to compile client-wasm and embed it into the server binary.</p>
+        </section>`;
+      console.error(err);
+    }
+  </script>
+</body>
+</html>

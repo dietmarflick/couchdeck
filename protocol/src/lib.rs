@@ -1,0 +1,378 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Wire protocol version checked during WebSocket handshake.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("binary serialization error: {0}")]
+    Codec(#[from] bincode::Error),
+}
+
+pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
+    Ok(bincode::serialize(value)?)
+}
+
+pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtocolError> {
+    Ok(bincode::deserialize(bytes)?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PlayerId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerRole {
+    Host,
+    Player,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Registered minigames. Air Hockey is v1; Connect Four & Battleship can be
+/// implemented against the same `Minigame` trait without changing wire plumbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GameId {
+    AirHockey,
+}
+
+impl GameId {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            GameId::AirHockey => "Air Hockey",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LobbyPhase {
+    AwaitingHost,
+    Lobby,
+    Playing,
+    PostGame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub id: PlayerId,
+    pub name: String,
+    pub role: PlayerRole,
+    pub connected: bool,
+    pub seat: Option<u8>,
+}
+
+/// Declarative pre-game option schema so the Host WASM UI renders settings
+/// dynamically for any registered minigame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameOptionKind {
+    IntRange {
+        min: i32,
+        max: i32,
+        step: i32,
+        default: i32,
+        unit: String,
+    },
+    Bool {
+        default: bool,
+    },
+    Choice {
+        options: Vec<String>,
+        default: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameOptionSpec {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub kind: GameOptionKind,
+}
+
+impl GameOptionSpec {
+    pub fn default_value(&self) -> GameOptionValue {
+        match &self.kind {
+            GameOptionKind::IntRange { default, .. } => GameOptionValue::Int(*default),
+            GameOptionKind::Bool { default } => GameOptionValue::Bool(*default),
+            GameOptionKind::Choice { default, .. } => GameOptionValue::Choice(*default),
+        }
+    }
+
+    pub fn validate(&self, value: &GameOptionValue) -> Result<(), String> {
+        match (&self.kind, value) {
+            (GameOptionKind::IntRange { min, max, step, .. }, GameOptionValue::Int(v)) => {
+                if v < min || v > max {
+                    return Err(format!(
+                        "'{}' must be between {} and {}",
+                        self.label, min, max
+                    ));
+                }
+                if *step > 1 && (*v - *min) % *step != 0 {
+                    return Err(format!("'{}' must align with step {}", self.label, step));
+                }
+                Ok(())
+            }
+            (GameOptionKind::Bool { .. }, GameOptionValue::Bool(_)) => Ok(()),
+            (GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(idx)) => {
+                if (*idx as usize) < options.len() {
+                    Ok(())
+                } else {
+                    Err(format!("'{}' choice out of range", self.label))
+                }
+            }
+            _ => Err(format!("invalid value type for option '{}'", self.label)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameOptionValue {
+    Int(i32),
+    Bool(bool),
+    Choice(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinigameMetadata {
+    pub id: GameId,
+    pub name: String,
+    pub description: String,
+    pub min_players: u8,
+    pub max_players: u8,
+    pub options: Vec<GameOptionSpec>,
+    pub hud_hint: String,
+}
+
+/// Instructs the mobile WASM client which touch control surface to display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TouchLayoutSpec {
+    LobbyOnly,
+    AirHockeyPad {
+        side: Side,
+    },
+    /// Reserved for future turn-based grid games (Connect Four, Battleship).
+    GridTap {
+        cols: u8,
+        rows: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LobbySnapshot {
+    pub phase: LobbyPhase,
+    pub players: Vec<PlayerInfo>,
+    pub selected_game: GameId,
+    pub available_games: Vec<MinigameMetadata>,
+    pub current_options: BTreeMap<String, GameOptionValue>,
+    pub invite_qr_visible: bool,
+    pub host_id: Option<PlayerId>,
+    pub can_start: bool,
+    pub start_block_reason: Option<String>,
+}
+
+/// High-frequency Air Hockey touch-pad sample (normalized `[0.0..=1.0]` within
+/// the player's half of the rink).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AirHockeyInput {
+    pub seq: u32,
+    pub x: f32,
+    pub y: f32,
+    pub touching: bool,
+}
+
+/// Discrete grid tap input for future board/party games.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridTapInput {
+    pub col: u8,
+    pub row: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum GameInput {
+    AirHockey(AirHockeyInput),
+    GridTap(GridTapInput),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatchPhase {
+    Countdown,
+    Playing,
+    GoalPause,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObstacleShape {
+    Circle,
+    Square,
+    Triangle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObstacleSnapshot {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub angle: f32,
+    pub shape: ObstacleShape,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AirHockeyRenderState {
+    pub puck_x: f32,
+    pub puck_y: f32,
+    pub puck_vx: f32,
+    pub puck_vy: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub left_speed: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+    pub right_speed: f32,
+    pub obstacles: Vec<ObstacleSnapshot>,
+    pub score_left: u8,
+    pub score_right: u8,
+    pub remaining_secs: f32,
+    pub phase: MatchPhase,
+    pub left_name: String,
+    pub right_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AirHockeyHudState {
+    pub score_left: u8,
+    pub score_right: u8,
+    pub remaining_secs: f32,
+    pub phase: MatchPhase,
+    pub left_name: String,
+    pub right_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GameHudSnapshot {
+    AirHockey(AirHockeyHudState),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GameRenderSnapshot {
+    AirHockey(AirHockeyRenderState),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchOutcome {
+    pub winner_name: Option<String>,
+    pub summary: String,
+}
+
+/// Snapshot pushed to the `/tv` browser spectator view (and used by the native
+/// DRM/KMS TV renderer).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TvViewSnapshot {
+    pub lobby: LobbySnapshot,
+    pub qr_url: Option<String>,
+    pub qr_caption: Option<String>,
+    pub game: Option<GameRenderSnapshot>,
+    pub outcome: Option<MatchOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ClientMessage {
+    Hello {
+        protocol_version: u16,
+        token: String,
+        reconnect_id: Option<String>,
+    },
+    SetName {
+        name: String,
+    },
+    SelectGame {
+        game_id: GameId,
+    },
+    SetOption {
+        key: String,
+        value: GameOptionValue,
+    },
+    ToggleInviteQr {
+        visible: bool,
+    },
+    StartGame,
+    ReturnToLobby,
+    GameInput(GameInput),
+    Ping {
+        client_time_ms: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ServerMessage {
+    Welcome {
+        player_id: PlayerId,
+        role: PlayerRole,
+        reconnect_id: String,
+        needs_name: bool,
+        layout: TouchLayoutSpec,
+    },
+    LobbyUpdate(LobbySnapshot),
+    GameStarted {
+        game_id: GameId,
+        layout: TouchLayoutSpec,
+        hud_hint: String,
+    },
+    GameHudUpdate(GameHudSnapshot),
+    MatchEnded(MatchOutcome),
+    Pong {
+        client_time_ms: u32,
+        server_time_ms: u32,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn air_hockey_input_roundtrip_and_compact_size() {
+        let msg = ClientMessage::GameInput(GameInput::AirHockey(AirHockeyInput {
+            seq: 42,
+            x: 0.75,
+            y: 0.25,
+            touching: true,
+        }));
+        let bytes = encode(&msg).expect("encode should succeed");
+        assert!(
+            bytes.len() <= 24,
+            "expected compact binary payload <= 24 bytes, got {} bytes",
+            bytes.len()
+        );
+        let decoded: ClientMessage = decode(&bytes).expect("decode should succeed");
+        assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn option_spec_validation_enforces_range_and_step() {
+        let spec = GameOptionSpec {
+            key: "match_duration_secs".into(),
+            label: "Match Duration".into(),
+            description: "Length of match".into(),
+            kind: GameOptionKind::IntRange {
+                min: 30,
+                max: 600,
+                step: 30,
+                default: 120,
+                unit: "s".into(),
+            },
+        };
+        assert!(spec.validate(&GameOptionValue::Int(120)).is_ok());
+        assert!(spec.validate(&GameOptionValue::Int(15)).is_err());
+        assert!(spec.validate(&GameOptionValue::Int(45)).is_err());
+        assert!(spec.validate(&GameOptionValue::Bool(true)).is_err());
+    }
+}

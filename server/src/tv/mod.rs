@@ -1,0 +1,451 @@
+pub mod canvas;
+#[cfg(target_os = "linux")]
+pub mod drm;
+
+use crate::games::air_hockey::{
+    interpolate_air_hockey, GOAL_HALF_H, MALLET_RADIUS, PUCK_RADIUS, RINK_HALF_H, RINK_HALF_W,
+};
+use crate::tv::canvas::Canvas;
+use protocol::{
+    AirHockeyRenderState, GameOptionValue, GameRenderSnapshot, LobbyPhase, ObstacleShape,
+    PlayerRole, TvViewSnapshot,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const LOGICAL_W: usize = 1280;
+pub const LOGICAL_H: usize = 720;
+
+pub trait TvBackend: Send {
+    fn name(&self) -> &'static str;
+    fn present_xrgb8888(
+        &mut self,
+        width: usize,
+        height: usize,
+        pixels: &[u32],
+    ) -> Result<(), String>;
+}
+
+/// Headless in-memory framebuffer backend (used for `--headless`, tests, WSL2,
+/// and automatic fallback when X11/Wayland holds DRM master).
+pub struct HeadlessBackend {
+    pub frames_presented: u64,
+}
+
+impl Default for HeadlessBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadlessBackend {
+    pub fn new() -> Self {
+        Self {
+            frames_presented: 0,
+        }
+    }
+}
+
+impl TvBackend for HeadlessBackend {
+    fn name(&self) -> &'static str {
+        "headless"
+    }
+
+    fn present_xrgb8888(
+        &mut self,
+        _width: usize,
+        _height: usize,
+        _pixels: &[u32],
+    ) -> Result<(), String> {
+        self.frames_presented += 1;
+        Ok(())
+    }
+}
+
+/// Shared double-buffered scene state published by the 120 Hz simulation loop
+/// and consumed by the 60 Hz TV render thread with smooth interpolation.
+#[derive(Clone)]
+pub struct TvSceneBuffer {
+    pub prev_game: Option<GameRenderSnapshot>,
+    pub curr: TvViewSnapshot,
+    pub updated_at: Instant,
+    pub sim_dt_secs: f32,
+}
+
+pub fn create_tv_backend(headless: bool, drm_device: Option<&str>) -> Box<dyn TvBackend> {
+    if headless {
+        tracing::info!("TV output using headless backend (--headless)");
+        return Box::new(HeadlessBackend::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match drm::DrmBackend::open(drm_device) {
+            Ok(backend) => return Box::new(backend),
+            Err(err) => {
+                tracing::warn!(
+                    "DRM/KMS unavailable ({}); falling back to headless TV backend. \
+                     If X11/Wayland holds DRM master, stop lightdm or view http://<host>:<port>/tv",
+                    err
+                );
+            }
+        }
+    }
+
+    let _ = drm_device;
+    Box::new(HeadlessBackend::new())
+}
+
+pub fn render_scene(canvas: &mut Canvas, scene: &TvSceneBuffer, alpha: f32) {
+    canvas.clear(0x000A_0F1E);
+
+    match scene.curr.lobby.phase {
+        LobbyPhase::AwaitingHost | LobbyPhase::Lobby => render_lobby(canvas, &scene.curr),
+        LobbyPhase::Playing => {
+            if let Some(GameRenderSnapshot::AirHockey(curr_ah)) = &scene.curr.game {
+                let state = match &scene.prev_game {
+                    Some(GameRenderSnapshot::AirHockey(prev_ah)) => {
+                        interpolate_air_hockey(prev_ah, curr_ah, alpha)
+                    }
+                    _ => curr_ah.clone(),
+                };
+                render_air_hockey(canvas, &state);
+            } else {
+                render_lobby(canvas, &scene.curr);
+            }
+        }
+        LobbyPhase::PostGame => render_post_game(canvas, &scene.curr),
+    }
+}
+
+fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
+    // Top title banner
+    canvas.fill_rect(0, 0, LOGICAL_W as i32, 92, 0x0011_1930, 1.0);
+    canvas.draw_text_centered("COUCHDECK", (LOGICAL_W / 2) as i32, 22, 6, 0x0038_BDF8);
+
+    // Left column: QR Code panel
+    canvas.fill_rect(70, 130, 500, 530, 0x0013_1C31, 1.0);
+    canvas.stroke_rect(70, 130, 500, 530, 3, 0x0026_3656);
+
+    if let Some(url) = &snap.qr_url {
+        let caption = snap.qr_caption.as_deref().unwrap_or("SCAN TO CONNECT");
+        canvas.draw_text_centered(caption, 320, 160, 3, 0x00F8_FAFC);
+        canvas.draw_qr(url, 320, 395, 340);
+        canvas.draw_text_centered(url, 320, 610, 2, 0x0094_A3B8);
+    } else {
+        canvas.draw_text_centered("INVITE QR HIDDEN", 320, 360, 3, 0x0094_A3B8);
+        canvas.draw_text_centered("HOST CAN RE-ENABLE IT", 320, 405, 2, 0x0064_748B);
+    }
+
+    // Right column: Lobby Roster & Selected Game Options
+    canvas.fill_rect(610, 130, 600, 530, 0x0013_1C31, 1.0);
+    canvas.stroke_rect(610, 130, 600, 530, 3, 0x0026_3656);
+
+    let game_title = format!("GAME: {}", snap.lobby.selected_game.display_name());
+    canvas.draw_text(&game_title, 645, 160, 3, 0x00FB_BF24);
+
+    canvas.draw_text("PLAYERS:", 645, 225, 3, 0x0038_BDF8);
+    if snap.lobby.players.is_empty() {
+        canvas.draw_text("WAITING FOR HOST...", 645, 275, 2, 0x0094_A3B8);
+    } else {
+        for (i, p) in snap.lobby.players.iter().enumerate() {
+            let y = 270 + (i as i32) * 44;
+            let badge = if p.role == PlayerRole::Host {
+                "[HOST]"
+            } else {
+                "[P]"
+            };
+            let line = format!("{} {}", badge, p.name);
+            let color = if p.connected {
+                0x00E2_E8F0
+            } else {
+                0x0064_748B
+            };
+            canvas.draw_text(&line, 645, y, 3, color);
+        }
+    }
+
+    canvas.draw_text("OPTIONS:", 645, 430, 3, 0x0038_BDF8);
+    for (idx, (k, v)) in snap.lobby.current_options.iter().enumerate() {
+        let y = 475 + (idx as i32) * 36;
+        let val_str = match v {
+            GameOptionValue::Int(n) => n.to_string(),
+            GameOptionValue::Bool(b) => b.to_string(),
+            GameOptionValue::Choice(c) => c.to_string(),
+        };
+        canvas.draw_text(&format!("{}: {}", k, val_str), 645, y, 2, 0x00CB_D5E1);
+    }
+
+    if let Some(reason) = &snap.lobby.start_block_reason {
+        canvas.draw_text(reason, 645, 610, 2, 0x00F9_7316);
+    } else {
+        canvas.draw_text("READY! HOST CAN START.", 645, 610, 2, 0x0022_C55E);
+    }
+}
+
+fn render_air_hockey(canvas: &mut Canvas, state: &AirHockeyRenderState) {
+    // Top HUD bar (72px tall)
+    canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
+    canvas.draw_text(&state.left_name, 40, 22, 3, 0x0022_D3EE);
+    let score_str = format!("{}  -  {}", state.score_left, state.score_right);
+    canvas.draw_text_centered(&score_str, (LOGICAL_W / 2) as i32, 16, 5, 0x00F8_FAFC);
+    let secs = state.remaining_secs.ceil().max(0.0) as u32;
+    let timer_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+    canvas.draw_text(&timer_str, (LOGICAL_W - 220) as i32, 22, 3, 0x00FB_BF24);
+
+    // Rink viewport (2:1 aspect centered in remaining 1280x648 area)
+    let rink_w = 1160.0_f32;
+    let rink_h = 580.0_f32;
+    let rink_ox = (LOGICAL_W as f32 - rink_w) * 0.5;
+    let rink_oy = 72.0 + ((LOGICAL_H as f32 - 72.0) - rink_h) * 0.5;
+    let scale = rink_w / (2.0 * RINK_HALF_W);
+
+    let to_px = |wx: f32, wy: f32| -> (f32, f32) {
+        (
+            rink_ox + (wx + RINK_HALF_W) * scale,
+            rink_oy + (wy + RINK_HALF_H) * scale,
+        )
+    };
+
+    // Rink ice surface & glowing border
+    canvas.fill_rect(
+        rink_ox as i32,
+        rink_oy as i32,
+        rink_w as i32,
+        rink_h as i32,
+        0x000E_172B,
+        1.0,
+    );
+    canvas.stroke_rect(
+        rink_ox as i32,
+        rink_oy as i32,
+        rink_w as i32,
+        rink_h as i32,
+        6,
+        0x0033_4155,
+    );
+
+    // Centerline & faceoff circle
+    let (cx, cy) = to_px(0.0, 0.0);
+    canvas.fill_rect(
+        cx as i32 - 2,
+        rink_oy as i32 + 6,
+        4,
+        rink_h as i32 - 12,
+        0x001E_3A5F,
+        1.0,
+    );
+    canvas.stroke_circle(cx, cy, 0.16 * scale, 4.0, 0x001E_3A5F, 0.9);
+
+    // Goal mouths (glowing cyan / magenta pockets)
+    let goal_h_px = (GOAL_HALF_H * 2.0 * scale) as i32;
+    let goal_top = (cy - GOAL_HALF_H * scale) as i32;
+    canvas.fill_rect(
+        rink_ox as i32 - 4,
+        goal_top,
+        10,
+        goal_h_px,
+        0x0022_D3EE,
+        0.95,
+    );
+    canvas.fill_rect(
+        (rink_ox + rink_w) as i32 - 6,
+        goal_top,
+        10,
+        goal_h_px,
+        0x00F4_3F5E,
+        0.95,
+    );
+
+    // Moving obstacles
+    for obs in &state.obstacles {
+        let (ox, oy) = to_px(obs.x, obs.y);
+        let r = obs.radius * scale;
+        match obs.shape {
+            ObstacleShape::Circle => {
+                canvas.fill_circle(ox, oy, r, 0x00A8_55F7, 0.92);
+                canvas.stroke_circle(ox, oy, r, 3.0, 0x00E9_D5FF, 0.9);
+            }
+            ObstacleShape::Square => {
+                canvas.fill_rotated_square(ox, oy, r * 0.88, obs.angle, 0x00FB_BF24);
+            }
+            ObstacleShape::Triangle => {
+                canvas.fill_rotated_triangle(ox, oy, r * 1.12, obs.angle, 0x0010_B981);
+            }
+        }
+    }
+
+    // Left mallet (Cyan + speed-scaled glow ring)
+    let (lx, ly) = to_px(state.left_x, state.left_y);
+    let mr = MALLET_RADIUS * scale;
+    let lglow = (state.left_speed / 3.0).clamp(0.0, 1.0);
+    if lglow > 0.05 {
+        canvas.stroke_circle(
+            lx,
+            ly,
+            mr + 5.0 + lglow * 8.0,
+            4.0,
+            0x0022_D3EE,
+            0.35 + lglow * 0.45,
+        );
+    }
+    canvas.fill_circle(lx, ly, mr, 0x0006_B6D4, 1.0);
+    canvas.fill_circle(lx, ly, mr * 0.48, 0x00EC_FEFF, 0.9);
+
+    // Right mallet (Magenta + speed-scaled glow ring)
+    let (rx, ry) = to_px(state.right_x, state.right_y);
+    let rglow = (state.right_speed / 3.0).clamp(0.0, 1.0);
+    if rglow > 0.05 {
+        canvas.stroke_circle(
+            rx,
+            ry,
+            mr + 5.0 + rglow * 8.0,
+            4.0,
+            0x00F4_3F5E,
+            0.35 + rglow * 0.45,
+        );
+    }
+    canvas.fill_circle(rx, ry, mr, 0x00E1_1D48, 1.0);
+    canvas.fill_circle(rx, ry, mr * 0.48, 0x00FF_F1F2, 0.9);
+
+    // Metallic puck
+    let (px, py) = to_px(state.puck_x, state.puck_y);
+    let pr = PUCK_RADIUS * scale;
+    canvas.fill_circle(px, py, pr, 0x00CB_D5E1, 1.0);
+    canvas.stroke_circle(px, py, pr * 0.72, 3.0, 0x00F8_FAFC, 0.9);
+}
+
+fn render_post_game(canvas: &mut Canvas, snap: &TvViewSnapshot) {
+    canvas.draw_text_centered(
+        "MATCH COMPLETE",
+        (LOGICAL_W / 2) as i32,
+        180,
+        6,
+        0x00FB_BF24,
+    );
+    if let Some(outcome) = &snap.outcome {
+        canvas.draw_text_centered(
+            &outcome.summary,
+            (LOGICAL_W / 2) as i32,
+            310,
+            4,
+            0x00F8_FAFC,
+        );
+    }
+    canvas.draw_text_centered(
+        "HOST CAN RETURN TO LOBBY",
+        (LOGICAL_W / 2) as i32,
+        450,
+        3,
+        0x0094_A3B8,
+    );
+}
+
+pub fn spawn_tv_thread(
+    headless: bool,
+    drm_device: Option<String>,
+    scene: Arc<RwLock<TvSceneBuffer>>,
+    running: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("couchdeck-tv-render".into())
+        .spawn(move || {
+            let mut backend = create_tv_backend(headless, drm_device.as_deref());
+            let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+            let frame_duration = Duration::from_micros(16_667); // 60 Hz
+
+            tracing::info!("TV render loop started (backend={})", backend.name());
+
+            while running.load(Ordering::Relaxed) {
+                let frame_start = Instant::now();
+                let snapshot = { scene.read().unwrap().clone() };
+                let elapsed = snapshot.updated_at.elapsed().as_secs_f32();
+                let alpha = if snapshot.sim_dt_secs > 1e-6 {
+                    (elapsed / snapshot.sim_dt_secs).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+
+                render_scene(&mut canvas, &snapshot, alpha);
+                if let Err(err) = backend.present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels) {
+                    tracing::warn!("TV present error ({}); switching to headless backend", err);
+                    backend = Box::new(HeadlessBackend::new());
+                }
+
+                let spent = frame_start.elapsed();
+                if let Some(remaining) = frame_duration.checked_sub(spent) {
+                    thread::sleep(remaining);
+                }
+            }
+        })
+        .expect("failed to spawn TV render thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::air_hockey::AirHockeyGame;
+    use crate::games::{GameRegistry, Minigame, PlayerSlot};
+    use crate::lobby::LobbyState;
+    use protocol::PlayerId;
+
+    #[test]
+    fn tv_renderer_renders_lobby_qr_and_air_hockey_frames_headless() {
+        let lobby = LobbyState::with_tokens("HOSTTEST", "JOINTEST");
+        let (qr_url, qr_caption) = lobby.active_qr("http://192.168.1.50:8080");
+        let scene = TvSceneBuffer {
+            prev_game: None,
+            curr: TvViewSnapshot {
+                lobby: lobby.snapshot(),
+                qr_url,
+                qr_caption,
+                game: None,
+                outcome: None,
+            },
+            updated_at: Instant::now(),
+            sim_dt_secs: 1.0 / 120.0,
+        };
+
+        let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+        let mut backend = HeadlessBackend::new();
+        render_scene(&mut canvas, &scene, 0.5);
+        backend
+            .present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels)
+            .unwrap();
+        assert_eq!(backend.frames_presented, 1);
+        assert!(
+            canvas.pixels.contains(&0x00F8_FAFC),
+            "expected bright QR card pixels in lobby frame"
+        );
+
+        // Now render an Air Hockey match frame
+        let mut game = AirHockeyGame::with_seed(1);
+        let slots = vec![
+            PlayerSlot {
+                id: PlayerId(1),
+                name: "P1".into(),
+                seat: 0,
+            },
+            PlayerSlot {
+                id: PlayerId(2),
+                name: "P2".into(),
+                seat: 1,
+            },
+        ];
+        game.start(
+            &slots,
+            &GameRegistry::default_options(protocol::GameId::AirHockey),
+        )
+        .unwrap();
+        let mut playing_scene = scene;
+        playing_scene.curr.lobby.phase = LobbyPhase::Playing;
+        playing_scene.curr.game = Some(game.render_snapshot());
+        render_scene(&mut canvas, &playing_scene, 0.5);
+        assert!(
+            canvas.pixels.contains(&0x0006_B6D4),
+            "expected left cyan mallet pixels in Air Hockey frame"
+        );
+    }
+}

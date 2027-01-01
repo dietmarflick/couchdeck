@@ -1,0 +1,458 @@
+use crate::games::{GameRegistry, PlayerSlot};
+use protocol::{
+    GameId, GameOptionValue, LobbyPhase, LobbySnapshot, PlayerId, PlayerInfo, PlayerRole,
+};
+use rand::Rng;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub struct ConnectedPlayer {
+    pub id: PlayerId,
+    pub name: String,
+    pub has_entered_name: bool,
+    pub role: PlayerRole,
+    pub reconnect_id: String,
+    pub connected: bool,
+    pub seat: Option<u8>,
+}
+
+impl ConnectedPlayer {
+    fn to_info(&self) -> PlayerInfo {
+        PlayerInfo {
+            id: self.id,
+            name: if self.has_entered_name {
+                self.name.clone()
+            } else {
+                format!("Player {}", self.id.0)
+            },
+            role: self.role,
+            connected: self.connected,
+            seat: self.seat,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinOutcome {
+    pub player_id: PlayerId,
+    pub role: PlayerRole,
+    pub reconnect_id: String,
+    pub needs_name: bool,
+}
+
+/// Authoritative Lobby + QR Pairing + Host/Player state machine.
+pub struct LobbyState {
+    pub phase: LobbyPhase,
+    pub host_token: String,
+    pub join_token: String,
+    pub selected_game: GameId,
+    pub current_options: BTreeMap<String, GameOptionValue>,
+    pub invite_qr_visible: bool,
+    next_player_id: u32,
+    players: Vec<ConnectedPlayer>,
+}
+
+impl Default for LobbyState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LobbyState {
+    pub fn new() -> Self {
+        let selected_game = GameId::AirHockey;
+        Self {
+            phase: LobbyPhase::AwaitingHost,
+            host_token: random_token(8),
+            join_token: random_token(8),
+            selected_game,
+            current_options: GameRegistry::default_options(selected_game),
+            invite_qr_visible: false,
+            next_player_id: 1,
+            players: Vec::new(),
+        }
+    }
+
+    pub fn with_tokens(host_token: impl Into<String>, join_token: impl Into<String>) -> Self {
+        let mut s = Self::new();
+        s.host_token = host_token.into();
+        s.join_token = join_token.into();
+        s
+    }
+
+    pub fn host_id(&self) -> Option<PlayerId> {
+        self.players
+            .iter()
+            .find(|p| p.role == PlayerRole::Host)
+            .map(|p| p.id)
+    }
+
+    pub fn player(&self, id: PlayerId) -> Option<&ConnectedPlayer> {
+        self.players.iter().find(|p| p.id == id)
+    }
+
+    /// Handles a new or reconnecting WebSocket client presenting a QR token.
+    pub fn connect(
+        &mut self,
+        token: &str,
+        reconnect_id: Option<&str>,
+    ) -> Result<JoinOutcome, String> {
+        // Reconnect existing player if reconnect_id matches.
+        if let Some(rid) = reconnect_id {
+            if let Some(existing) = self.players.iter_mut().find(|p| p.reconnect_id == rid) {
+                existing.connected = true;
+                return Ok(JoinOutcome {
+                    player_id: existing.id,
+                    role: existing.role,
+                    reconnect_id: existing.reconnect_id.clone(),
+                    needs_name: !existing.has_entered_name,
+                });
+            }
+        }
+
+        let has_host = self.host_id().is_some();
+
+        let role = if token == self.host_token {
+            if !has_host {
+                PlayerRole::Host
+            } else {
+                return Err(
+                    "Host has already connected. Please scan the Invite QR code on the TV.".into(),
+                );
+            }
+        } else if token == self.join_token {
+            if !has_host {
+                return Err("Waiting for the Host to connect first.".into());
+            }
+            if self.phase == LobbyPhase::Playing {
+                return Err("Match is currently in progress.".into());
+            }
+            let meta = GameRegistry::metadata(self.selected_game);
+            if self.players.len() >= meta.max_players as usize {
+                return Err(format!(
+                    "Lobby is full ({} players max for {}).",
+                    meta.max_players, meta.name
+                ));
+            }
+            PlayerRole::Player
+        } else {
+            return Err("Invalid or expired QR code token.".into());
+        };
+
+        let id = PlayerId(self.next_player_id);
+        self.next_player_id += 1;
+        let seat = self.next_free_seat();
+        let rid = random_token(12);
+
+        self.players.push(ConnectedPlayer {
+            id,
+            name: String::new(),
+            has_entered_name: false,
+            role,
+            reconnect_id: rid.clone(),
+            connected: true,
+            seat: Some(seat),
+        });
+
+        if role == PlayerRole::Host && self.phase == LobbyPhase::AwaitingHost {
+            self.phase = LobbyPhase::Lobby;
+            self.invite_qr_visible = true;
+        }
+
+        Ok(JoinOutcome {
+            player_id: id,
+            role,
+            reconnect_id: rid,
+            needs_name: true,
+        })
+    }
+
+    pub fn set_name(&mut self, player_id: PlayerId, raw_name: &str) -> Result<(), String> {
+        let trimmed: String = raw_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(16)
+            .collect();
+        if trimmed.is_empty() {
+            return Err("Please enter a display name (1-16 characters).".into());
+        }
+        let player = self
+            .players
+            .iter_mut()
+            .find(|p| p.id == player_id)
+            .ok_or_else(|| "Unknown player".to_string())?;
+        player.name = trimmed;
+        player.has_entered_name = true;
+        Ok(())
+    }
+
+    pub fn select_game(&mut self, actor: PlayerId, game_id: GameId) -> Result<(), String> {
+        self.require_host(actor)?;
+        if self.phase == LobbyPhase::Playing {
+            return Err("Cannot change game while playing.".into());
+        }
+        self.selected_game = game_id;
+        self.current_options = GameRegistry::default_options(game_id);
+        Ok(())
+    }
+
+    pub fn set_option(
+        &mut self,
+        actor: PlayerId,
+        key: String,
+        value: GameOptionValue,
+    ) -> Result<(), String> {
+        self.require_host(actor)?;
+        if self.phase == LobbyPhase::Playing {
+            return Err("Cannot change options while playing.".into());
+        }
+        let meta = GameRegistry::metadata(self.selected_game);
+        let spec = meta
+            .options
+            .iter()
+            .find(|s| s.key == key)
+            .ok_or_else(|| format!("Unknown option '{}'", key))?;
+        spec.validate(&value)?;
+        self.current_options.insert(key, value);
+        Ok(())
+    }
+
+    pub fn toggle_invite_qr(&mut self, actor: PlayerId, visible: bool) -> Result<(), String> {
+        self.require_host(actor)?;
+        self.invite_qr_visible = visible;
+        Ok(())
+    }
+
+    pub fn start_game(&mut self, actor: PlayerId) -> Result<Vec<PlayerSlot>, String> {
+        self.require_host(actor)?;
+        if self.phase == LobbyPhase::Playing {
+            return Err("Game already running.".into());
+        }
+        let (can_start, reason) = self.evaluate_start_readiness();
+        if !can_start {
+            return Err(reason.unwrap_or_else(|| "Cannot start game yet.".into()));
+        }
+
+        let mut slots: Vec<PlayerSlot> = self
+            .players
+            .iter()
+            .filter(|p| p.connected && p.has_entered_name)
+            .enumerate()
+            .map(|(idx, p)| PlayerSlot {
+                id: p.id,
+                name: p.name.clone(),
+                seat: p.seat.unwrap_or(idx as u8),
+            })
+            .collect();
+        slots.sort_by_key(|s| s.seat);
+
+        self.phase = LobbyPhase::Playing;
+        self.invite_qr_visible = false;
+        Ok(slots)
+    }
+
+    pub fn finish_game(&mut self) {
+        if self.phase == LobbyPhase::Playing {
+            self.phase = LobbyPhase::PostGame;
+        }
+    }
+
+    pub fn return_to_lobby(&mut self, actor: PlayerId) -> Result<(), String> {
+        self.require_host(actor)?;
+        self.phase = if self.host_id().is_some() {
+            LobbyPhase::Lobby
+        } else {
+            LobbyPhase::AwaitingHost
+        };
+        Ok(())
+    }
+
+    pub fn disconnect(&mut self, player_id: PlayerId) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == player_id) {
+            p.connected = false;
+        }
+        // In Lobby (not mid-match), remove disconnected guests cleanly; if everyone leaves,
+        // reset to AwaitingHost so a new Host QR scan can claim the room.
+        if self.phase != LobbyPhase::Playing {
+            self.players.retain(|p| p.connected);
+            if self.players.is_empty() {
+                self.phase = LobbyPhase::AwaitingHost;
+                self.invite_qr_visible = false;
+            } else if self.host_id().is_none() {
+                // Promote first remaining connected player to Host.
+                if let Some(first) = self.players.first_mut() {
+                    first.role = PlayerRole::Host;
+                }
+            }
+        }
+    }
+
+    pub fn active_qr(&self, base_url: &str) -> (Option<String>, Option<String>) {
+        match self.phase {
+            LobbyPhase::AwaitingHost => (
+                Some(format!("{}/?token={}", base_url, self.host_token)),
+                Some("Scan to become HOST".into()),
+            ),
+            LobbyPhase::Lobby if self.invite_qr_visible => (
+                Some(format!("{}/?token={}", base_url, self.join_token)),
+                Some("Scan to JOIN as Player".into()),
+            ),
+            _ => (None, None),
+        }
+    }
+
+    pub fn snapshot(&self) -> LobbySnapshot {
+        let (can_start, start_block_reason) = self.evaluate_start_readiness();
+        LobbySnapshot {
+            phase: self.phase,
+            players: self.players.iter().map(ConnectedPlayer::to_info).collect(),
+            selected_game: self.selected_game,
+            available_games: GameRegistry::available_games(),
+            current_options: self.current_options.clone(),
+            invite_qr_visible: self.invite_qr_visible,
+            host_id: self.host_id(),
+            can_start,
+            start_block_reason,
+        }
+    }
+
+    fn require_host(&self, actor: PlayerId) -> Result<(), String> {
+        if self.host_id() == Some(actor) {
+            Ok(())
+        } else {
+            Err("Only the Host can perform this action.".into())
+        }
+    }
+
+    fn evaluate_start_readiness(&self) -> (bool, Option<String>) {
+        let meta = GameRegistry::metadata(self.selected_game);
+        let ready_count = self
+            .players
+            .iter()
+            .filter(|p| p.connected && p.has_entered_name)
+            .count();
+
+        if ready_count < meta.min_players as usize {
+            return (
+                false,
+                Some(format!(
+                    "Need {} named players to start {} ({} ready).",
+                    meta.min_players, meta.name, ready_count
+                )),
+            );
+        }
+        if ready_count > meta.max_players as usize {
+            return (
+                false,
+                Some(format!(
+                    "Too many players for {} (max {}).",
+                    meta.name, meta.max_players
+                )),
+            );
+        }
+        (true, None)
+    }
+
+    fn next_free_seat(&self) -> u8 {
+        for seat in 0..16u8 {
+            if !self.players.iter().any(|p| p.seat == Some(seat)) {
+                return seat;
+            }
+        }
+        self.players.len() as u8
+    }
+}
+
+fn random_token(len: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::air_hockey::{OPT_MATCH_DURATION, OPT_OBSTACLE_COUNT};
+
+    #[test]
+    fn host_pairing_invite_qr_and_start_flow() {
+        let mut lobby = LobbyState::with_tokens("HOST1234", "JOIN5678");
+        assert_eq!(lobby.phase, LobbyPhase::AwaitingHost);
+
+        // Guest cannot join before Host claims the session.
+        assert!(lobby.connect("JOIN5678", None).is_err());
+
+        // First scan with host_token becomes Host.
+        let host = lobby.connect("HOST1234", None).unwrap();
+        assert_eq!(host.role, PlayerRole::Host);
+        assert_eq!(lobby.phase, LobbyPhase::Lobby);
+        assert!(lobby.invite_qr_visible);
+
+        // Second scan with host_token is rejected.
+        assert!(lobby.connect("HOST1234", None).is_err());
+
+        // Host enters name and adjusts pre-game Air Hockey options.
+        lobby.set_name(host.player_id, "Dietmar").unwrap();
+        lobby
+            .set_option(
+                host.player_id,
+                OPT_MATCH_DURATION.into(),
+                GameOptionValue::Int(90),
+            )
+            .unwrap();
+        lobby
+            .set_option(
+                host.player_id,
+                OPT_OBSTACLE_COUNT.into(),
+                GameOptionValue::Int(0),
+            )
+            .unwrap();
+
+        // Out-of-range option is rejected.
+        assert!(lobby
+            .set_option(
+                host.player_id,
+                OPT_OBSTACLE_COUNT.into(),
+                GameOptionValue::Int(99),
+            )
+            .is_err());
+
+        // Cannot start with only 1 player.
+        assert!(lobby.start_game(host.player_id).is_err());
+
+        // Second player joins via Invite QR and sets name.
+        let p2 = lobby.connect("JOIN5678", None).unwrap();
+        assert_eq!(p2.role, PlayerRole::Player);
+        // Non-host cannot modify options or start game.
+        assert!(lobby
+            .set_option(
+                p2.player_id,
+                OPT_OBSTACLE_COUNT.into(),
+                GameOptionValue::Int(2),
+            )
+            .is_err());
+        assert!(lobby.start_game(p2.player_id).is_err());
+
+        lobby.set_name(p2.player_id, "Alex").unwrap();
+
+        // Third player rejected because Air Hockey max_players == 2.
+        assert!(lobby.connect("JOIN5678", None).is_err());
+
+        // Host starts the match cleanly.
+        let slots = lobby.start_game(host.player_id).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(lobby.phase, LobbyPhase::Playing);
+    }
+
+    #[test]
+    fn disconnect_all_resets_to_awaiting_host() {
+        let mut lobby = LobbyState::with_tokens("HOST", "JOIN");
+        let host = lobby.connect("HOST", None).unwrap();
+        lobby.disconnect(host.player_id);
+        assert_eq!(lobby.phase, LobbyPhase::AwaitingHost);
+        assert!(lobby.host_id().is_none());
+    }
+}

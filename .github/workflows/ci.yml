@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Lint & Test (aarch64 + WASM)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock)
+        run: |
+          WBG_VER="$(cargo metadata --format-version 1 --no-deps >/dev/null && cargo tree -p couchdeck-client-wasm -e normal -i wasm-bindgen --depth 0 | awk '{print $2}' | sed 's/^v//')"
+          echo "Installing wasm-bindgen-cli ${WBG_VER}"
+          cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+
+      - name: Check POSIX shell scripts
+        run: |
+          sh -n install.sh
+          sh -n run.sh
+          sh -n scripts/build-release.sh
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build WASM controller bundle
+        run: |
+          cargo build -p couchdeck-client-wasm --target wasm32-unknown-unknown --release
+          rm -rf server/web-dist/pkg
+          mkdir -p server/web-dist/pkg
+          cp client-wasm/static/* server/web-dist/
+          wasm-bindgen --target web --no-typescript \
+            --out-dir server/web-dist/pkg \
+            --out-name couchdeck_client \
+            target/wasm32-unknown-unknown/release/couchdeck_client_wasm.wasm
+
+      - name: Run Clippy
+        run: |
+          cargo clippy -p protocol -p couchdeck-server --all-targets -- -D warnings
+          cargo clippy -p couchdeck-client-wasm --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test -p protocol -p couchdeck-server --verbose
+
+      - name: Verify release single-binary build
+        run: cargo build -p couchdeck-server --release

@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CouchDeck TV</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; width: 100%; height: 100%; overflow: hidden;
+      background: #0a0f1e; color: #f8fafc;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #root { width: 100%; height: 100%; display: flex; flex-direction: column; }
+    .topbar {
+      height: 68px; background: #111930; border-bottom: 1px solid #1e293b;
+      display: flex; align-items: center; justify-content: space-between; padding: 0 32px;
+    }
+    .brand { font-size: 1.8rem; font-weight: 800; letter-spacing: 0.14em; color: #38bdf8; }
+    .status { color: #94a3b8; font-weight: 600; }
+    .lobby-grid {
+      flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 28px;
+      padding: 28px 40px; align-items: stretch;
+    }
+    .panel {
+      background: #131c31; border: 2px solid #263656; border-radius: 18px;
+      padding: 28px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px;
+    }
+    .panel-left { align-items: center; }
+    .panel-right { align-items: flex-start; justify-content: flex-start; }
+    .qr-box { width: 320px; height: 320px; background: #f8fafc; border-radius: 12px; padding: 10px; }
+    .qr-box img { width: 100%; height: 100%; display: block; }
+    .url-code {
+      font-family: monospace; font-size: 0.95rem; color: #94a3b8;
+      background: #0b1224; padding: 8px 14px; border-radius: 8px; word-break: break-all;
+    }
+    .players { width: 100%; list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+    .players li {
+      background: #0b1224; padding: 12px 16px; border-radius: 10px;
+      display: flex; justify-content: space-between; font-size: 1.15rem; font-weight: 600;
+    }
+    .pill { background: #1e293b; color: #38bdf8; padding: 2px 10px; border-radius: 999px; font-size: 0.85rem; }
+    .opt-line { color: #cbd5e1; font-size: 1.05rem; }
+    #arena-wrap { flex: 1; display: none; flex-direction: column; }
+    #hud {
+      height: 64px; background: #0f172a; display: flex; align-items: center;
+      justify-content: space-between; padding: 0 40px; font-size: 1.5rem; font-weight: 800;
+    }
+    #rink { flex: 1; width: 100%; height: calc(100% - 64px); display: block; }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <div id="lobby-wrap" style="display:flex; flex-direction:column; flex:1;">
+      <header class="topbar">
+        <div class="brand">COUCHDECK</div>
+        <div class="status" id="tv-status">TV Preview — Connecting...</div>
+      </header>
+      <div class="lobby-grid">
+        <section class="panel panel-left">
+          <h2 id="qr-caption" style="margin:0; font-size:1.5rem;">Scan to become HOST</h2>
+          <div class="qr-box" id="qr-box"></div>
+          <div class="url-code" id="qr-url"></div>
+        </section>
+        <section class="panel panel-right">
+          <h2 id="game-title" style="margin:0; color:#fbbf24; font-size:1.6rem;">Game: Air Hockey</h2>
+          <h3 style="margin:12px 0 0; color:#38bdf8;">Players</h3>
+          <ul class="players" id="player-list"></ul>
+          <h3 style="margin:16px 0 0; color:#38bdf8;">Options</h3>
+          <div id="option-list"></div>
+          <div id="start-status" style="margin-top:auto; font-size:1.1rem; font-weight:700; color:#f97316;"></div>
+        </section>
+      </div>
+    </div>
+
+    <div id="arena-wrap">
+      <div id="hud">
+        <span id="left-label" style="color:#22d3ee;">Left</span>
+        <span id="score-label">0 - 0</span>
+        <span id="timer-label" style="color:#fbbf24;">02:00</span>
+        <span id="right-label" style="color:#f43f5e;">Right</span>
+      </div>
+      <canvas id="rink"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/tv`);
+    let latestState = null;
+    let lastQrUrl = null;
+
+    ws.onopen = () => { document.getElementById("tv-status").textContent = "TV Preview — Live"; };
+    ws.onclose = () => { document.getElementById("tv-status").textContent = "TV Preview — Disconnected"; };
+    ws.onmessage = (ev) => {
+      latestState = JSON.parse(ev.data);
+      updateView(latestState);
+    };
+
+    function updateView(snap) {
+      const playing = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
+      document.getElementById("lobby-wrap").style.display = playing ? "none" : "flex";
+      document.getElementById("arena-wrap").style.display = playing ? "flex" : "none";
+
+      if (playing) {
+        const g = snap.game.AirHockey;
+        document.getElementById("left-label").textContent = g.left_name;
+        document.getElementById("right-label").textContent = g.right_name;
+        document.getElementById("score-label").textContent = `${g.score_left}  -  ${g.score_right}`;
+        const secs = Math.max(0, Math.ceil(g.remaining_secs));
+        const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+        const ss = String(secs % 60).padStart(2, "0");
+        document.getElementById("timer-label").textContent = `${mm}:${ss}`;
+        drawRink(g);
+        return;
+      }
+
+      if (snap.lobby.phase === "PostGame" && snap.outcome) {
+        document.getElementById("qr-caption").textContent = "MATCH COMPLETE";
+        document.getElementById("qr-box").innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#0f172a;font-size:1.5rem;font-weight:800;text-align:center;padding:16px;">${snap.outcome.summary}</div>`;
+        document.getElementById("qr-url").textContent = "Host can return to Lobby";
+        lastQrUrl = null;
+      } else if (snap.qr_url) {
+        document.getElementById("qr-caption").textContent = snap.qr_caption || "Scan QR";
+        document.getElementById("qr-url").textContent = snap.qr_url;
+        if (lastQrUrl !== snap.qr_url) {
+          lastQrUrl = snap.qr_url;
+          document.getElementById("qr-box").innerHTML = `<img alt="QR" src="/api/qr.svg?data=${encodeURIComponent(snap.qr_url)}" />`;
+        }
+      } else {
+        document.getElementById("qr-caption").textContent = "Invite QR Hidden";
+        document.getElementById("qr-box").innerHTML = "";
+        document.getElementById("qr-url").textContent = "Host can toggle Invite QR";
+        lastQrUrl = null;
+      }
+
+      const plist = document.getElementById("player-list");
+      plist.innerHTML = snap.lobby.players.length
+        ? snap.lobby.players.map(p => `<li><span>${p.name}</span><span class="pill">${p.role.toUpperCase()}</span></li>`).join("")
+        : `<li style="color:#64748b;">Waiting for Host to scan QR...</li>`;
+
+      const olist = document.getElementById("option-list");
+      olist.innerHTML = Object.entries(snap.lobby.current_options).map(([k, v]) => {
+        const val = typeof v === "object" ? Object.values(v)[0] : v;
+        return `<div class="opt-line">${k}: <strong style="color:#fbbf24;">${val}</strong></div>`;
+      }).join("");
+
+      const st = document.getElementById("start-status");
+      if (snap.lobby.start_block_reason) {
+        st.style.color = "#f97316";
+        st.textContent = snap.lobby.start_block_reason;
+      } else {
+        st.style.color = "#22c55e";
+        st.textContent = "Ready! Host can press Start Match.";
+      }
+    }
+
+    function drawRink(g) {
+      const canvas = document.getElementById("rink");
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#0a0f1e";
+      ctx.fillRect(0, 0, w, h);
+
+      const scale = Math.min((w - 64) / 2.0, (h - 48) / 1.0);
+      const rw = 2.0 * scale;
+      const rh = 1.0 * scale;
+      const ox = (w - rw) / 2;
+      const oy = (h - rh) / 2;
+      const toX = x => ox + (x + 1.0) * scale;
+      const toY = y => oy + (y + 0.5) * scale;
+
+      ctx.fillStyle = "#0e172b";
+      ctx.fillRect(ox, oy, rw, rh);
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 6;
+      ctx.strokeRect(ox, oy, rw, rh);
+
+      // Centerline & faceoff circle
+      ctx.strokeStyle = "#1e3a5f";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(toX(0), oy);
+      ctx.lineTo(toX(0), oy + rh);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(toX(0), toY(0), 0.16 * scale, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Goals
+      const gh = 0.36 * scale;
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillRect(ox - 4, toY(0) - gh / 2, 10, gh);
+      ctx.fillStyle = "#f43f5e";
+      ctx.fillRect(ox + rw - 6, toY(0) - gh / 2, 10, gh);
+
+      // Obstacles
+      for (const o of g.obstacles) {
+        ctx.save();
+        ctx.translate(toX(o.x), toY(o.y));
+        ctx.rotate(o.angle);
+        const r = o.radius * scale;
+        if (o.shape === "Circle") {
+          ctx.fillStyle = "#a855f7";
+          ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+        } else if (o.shape === "Square") {
+          const half = r * 0.88;
+          ctx.fillStyle = "#fbbf24";
+          ctx.fillRect(-half, -half, half * 2, half * 2);
+        } else {
+          const tr = r * 1.12;
+          ctx.fillStyle = "#10b981";
+          ctx.beginPath();
+          ctx.moveTo(tr, 0);
+          ctx.lineTo(-0.5 * tr, 0.866 * tr);
+          ctx.lineTo(-0.5 * tr, -0.866 * tr);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Mallets
+      const mr = 0.072 * scale;
+      for (const [mx, my, col, inner] of [
+        [g.left_x, g.left_y, "#06b6d4", "#ecfeff"],
+        [g.right_x, g.right_y, "#e11d48", "#fff1f2"],
+      ]) {
+        ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(toX(mx), toY(my), mr, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = inner;
+        ctx.beginPath(); ctx.arc(toX(mx), toY(my), mr * 0.45, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Metallic puck
+      ctx.fillStyle = "#cbd5e1";
+      ctx.beginPath(); ctx.arc(toX(g.puck_x), toY(g.puck_y), 0.042 * scale, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#f8fafc";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+  </script>
+</body>
+</html>

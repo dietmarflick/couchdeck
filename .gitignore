@@ -1,0 +1,6 @@
+/target
+/server/web-dist/pkg
+**/*.rs.bk
+*.swp
+.DS_Store
+Cargo.lock

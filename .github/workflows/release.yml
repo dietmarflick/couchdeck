@@ -1,0 +1,70 @@
+name: Release (aarch64 single binary)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-release:
+    name: Build & Publish aarch64-unknown-linux-gnu
+    runs-on: ubuntu-24.04-arm
+    # Debian 12 (Bookworm, glibc 2.36) guarantees compatibility with
+    # Raspberry Pi OS 64-bit Bookworm and Trixie.
+    container:
+      image: rust:1-bookworm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock)
+        run: |
+          WBG_VER="$(cargo tree -p couchdeck-client-wasm -e normal -i wasm-bindgen --depth 0 | awk '{print $2}' | sed 's/^v//')"
+          echo "Installing wasm-bindgen-cli ${WBG_VER}"
+          cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+
+      - name: Build embedded WASM + aarch64 single binary
+        run: ./scripts/build-release.sh
+
+      - name: Package release asset & SHA-256 checksum
+        run: |
+          mkdir -p dist
+          cp target/release/couchdeck dist/couchdeck-aarch64-unknown-linux-gnu
+          chmod +x dist/couchdeck-aarch64-unknown-linux-gnu
+          (cd dist && sha256sum couchdeck-aarch64-unknown-linux-gnu > couchdeck-aarch64-unknown-linux-gnu.sha256)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/couchdeck-aarch64-unknown-linux-gnu
+            dist/couchdeck-aarch64-unknown-linux-gnu.sha256
+
+      - name: Upload workflow artifact (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: couchdeck-aarch64-unknown-linux-gnu
+          path: dist/*
