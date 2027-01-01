@@ -5,6 +5,11 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,7 +34,7 @@ jobs:
 
       - name: Install wasm-bindgen-cli (matching Cargo.lock)
         run: |
-          WBG_VER="$(cargo metadata --format-version 1 --no-deps >/dev/null && cargo tree -p couchdeck-client-wasm -e normal -i wasm-bindgen --depth 0 | awk '{print $2}' | sed 's/^v//')"
+          WBG_VER="$(cargo tree -p couchdeck-client-wasm -e normal -i wasm-bindgen --depth 0 | awk '{print $2}' | sed 's/^v//')"
           echo "Installing wasm-bindgen-cli ${WBG_VER}"
           cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
 
@@ -52,6 +57,7 @@ jobs:
             --out-dir server/web-dist/pkg \
             --out-name couchdeck_client \
             target/wasm32-unknown-unknown/release/couchdeck_client_wasm.wasm
+          test -s server/web-dist/pkg/couchdeck_client_bg.wasm
 
       - name: Run Clippy
         run: |
@@ -62,4 +68,6 @@ jobs:
         run: cargo test -p protocol -p couchdeck-server --verbose
 
       - name: Verify release single-binary build
-        run: cargo build -p couchdeck-server --release
+        run: |
+          cargo build -p couchdeck-server --release
+          ls -lh target/release/couchdeck
