@@ -287,8 +287,8 @@ impl AppRuntime {
                 } else {
                     // Always update native TV double buffer at 120 Hz for silky 60 Hz interpolation.
                     runtime.publish_tv_native_only(&core, Some(prev_render));
-                    // Push /ws/tv browser preview at 30 Hz (every 4th tick) to keep JSON bandwidth light.
-                    if tick_count.is_multiple_of(4) {
+                    // Push /ws/tv browser preview at 60 Hz (every 2nd tick) for silky desktop/WSL2 rendering.
+                    if tick_count.is_multiple_of(2) {
                         runtime.broadcast_tv_json_locked();
                     }
                 }

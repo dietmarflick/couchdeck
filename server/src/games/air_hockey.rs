@@ -22,10 +22,13 @@ pub const MALLET_RADIUS: f32 = 0.072;
 pub const OBSTACLE_RADIUS: f32 = 0.062;
 
 pub const MAX_PUCK_SPEED: f32 = 3.2;
-pub const MAX_MALLET_SPEED: f32 = 3.6;
-pub const PUCK_AIR_DAMPING: f32 = 0.28; // gentle air-table drag per second
+pub const MAX_MALLET_SPEED: f32 = 4.4;
+/// Exponential pursuit time constant (~1 phone frame at 60 Hz) so mallet
+/// velocity stays smooth across physics substeps instead of spiking.
+const MALLET_TRACK_TAU: f32 = 0.018;
+pub const PUCK_AIR_DAMPING: f32 = 0.20; // silky air-table drag per second
 pub const RESTITUTION_WALL: f32 = 0.92;
-pub const RESTITUTION_MALLET: f32 = 0.94;
+pub const RESTITUTION_MALLET_REBOUND: f32 = 0.88;
 pub const RESTITUTION_OBSTACLE: f32 = 0.95;
 pub const GOAL_PAUSE_SECS: f32 = 1.2;
 
@@ -339,13 +342,14 @@ impl AirHockeyGame {
     fn step_mallet(mallet: &mut Mallet, dt: f32) {
         let clamped_target = Mallet::clamp_to_half(mallet.side, mallet.target);
         let delta = clamped_target.sub(mallet.pos);
-        let max_step = MAX_MALLET_SPEED * dt;
-        let dist = delta.len();
-        let next_pos = if dist > max_step && dist > 1e-6 {
-            mallet.pos.add(delta.scale(max_step / dist))
-        } else {
-            clamped_target
-        };
+        let mut desired_vel = delta.scale(1.0 / MALLET_TRACK_TAU);
+        cap_speed(&mut desired_vel, MAX_MALLET_SPEED);
+
+        let mut next_pos = mallet.pos.add(desired_vel.scale(dt));
+        // Avoid overshooting the target on tiny remaining distances.
+        if delta.dot(clamped_target.sub(next_pos)) < 0.0 {
+            next_pos = clamped_target;
+        }
         let next_pos = Mallet::clamp_to_half(mallet.side, next_pos);
         mallet.vel = if dt > 1e-6 {
             next_pos.sub(mallet.pos).scale(1.0 / dt)
@@ -405,6 +409,56 @@ impl AirHockeyGame {
         }
     }
 
+    /// Applies realistic mallet-to-puck collision response:
+    /// - Gentle pushes on a stationary puck accelerate smoothly at 1.0x pusher speed.
+    /// - Fast strikes add progressive arcade elasticity (up to 1.38x) for crisp shots.
+    /// - Fast incoming pucks rebound crisply off stationary mallets (~0.88 restitution),
+    ///   while very slow pucks can be cleanly trapped/controlled.
+    fn apply_mallet_collision_impulse(
+        puck_vel: &mut Vec2,
+        mallet_vel: Vec2,
+        normal: Vec2,
+        puck_x: f32,
+        audio: &mut Vec<AudioCommand>,
+    ) -> bool {
+        let vp_n = puck_vel.dot(normal);
+        let vm_n = mallet_vel.dot(normal);
+        let closing = vm_n - vp_n;
+        if closing <= 0.0 {
+            return false;
+        }
+
+        // Rebound component when puck is moving into the mallet (tapers to 0 at trapping speeds).
+        let incoming_puck = (-vp_n).max(0.0);
+        let e_rebound = smoothstep(0.06, 0.35, incoming_puck) * RESTITUTION_MALLET_REBOUND;
+
+        // Active push transfer: 1.0x pusher speed on gentle pushes, smoothly ramping up on hard slaps.
+        let push_speed = vm_n.max(0.0);
+        let strike_boost = smoothstep(0.65, 2.6, push_speed) * 0.38;
+        let k_push = 1.0 + strike_boost;
+
+        let new_vp_n = (k_push * push_speed + e_rebound * incoming_puck).max(vm_n);
+
+        // Preserve tangential glide with gentle surface friction coupling from mallet motion.
+        let vp_t = puck_vel.sub(normal.scale(vp_n));
+        let vm_t = mallet_vel.sub(normal.scale(vm_n));
+        let new_vp_t = vp_t.add(vm_t.sub(vp_t).scale(0.12));
+
+        *puck_vel = new_vp_t.add(normal.scale(new_vp_n));
+        cap_speed(puck_vel, MAX_PUCK_SPEED);
+
+        if closing > 0.08 {
+            emit_impact(
+                audio,
+                AudioCommand::PuckMalletImpact {
+                    intensity: (closing / MAX_PUCK_SPEED).clamp(0.06, 1.0),
+                    pan: puck_x.clamp(-1.0, 1.0),
+                },
+            );
+        }
+        true
+    }
+
     /// Resolves continuous swept collision between moving puck and moving mallet
     /// within a single substep `[0, sub_dt]` to guarantee zero tunneling.
     #[allow(clippy::too_many_arguments)]
@@ -427,33 +481,22 @@ impl AirHockeyGame {
             let p_at_toi = puck_prev.add(puck_vel.scale(toi));
             let contact_normal = p_at_toi.sub(m_at_toi).normalized();
 
-            let rel_v = puck_vel.sub(mallet_vel);
-            let vn = rel_v.dot(contact_normal);
-            if vn < 0.0 {
-                let impact_speed = -vn;
-                let impulse = -(1.0 + RESTITUTION_MALLET) * vn;
-                *puck_vel = puck_vel.add(contact_normal.scale(impulse));
-                let mallet_push = mallet_vel.dot(contact_normal).max(0.0) * 0.25;
-                *puck_vel = puck_vel.add(contact_normal.scale(mallet_push));
-                cap_speed(puck_vel, MAX_PUCK_SPEED);
-
+            if Self::apply_mallet_collision_impulse(
+                puck_vel,
+                mallet_vel,
+                contact_normal,
+                p_at_toi.x,
+                audio,
+            ) {
                 let rem_dt = (sub_dt - toi).max(0.0);
                 *puck_pos = m_at_toi
                     .add(contact_normal.scale(combined_r + 1e-4))
                     .add(puck_vel.scale(rem_dt));
-
-                emit_impact(
-                    audio,
-                    AudioCommand::PuckMalletImpact {
-                        intensity: (impact_speed / MAX_PUCK_SPEED).clamp(0.08, 1.0),
-                        pan: puck_pos.x.clamp(-1.0, 1.0),
-                    },
-                );
                 return;
             }
         }
 
-        // Fallback static penetration check against end-of-substep positions (resting contact).
+        // Fallback static penetration check against end-of-substep positions (resting/gentle push).
         let diff = puck_pos.sub(mallet_curr);
         let dist = diff.len();
         if dist < combined_r {
@@ -463,20 +506,7 @@ impl AirHockeyGame {
                 Vec2::new(1.0, 0.0)
             };
             *puck_pos = mallet_curr.add(normal.scale(combined_r + 1e-4));
-            let rel_v = puck_vel.sub(mallet_vel);
-            let vn = rel_v.dot(normal);
-            if vn < 0.0 {
-                let impact_speed = -vn;
-                *puck_vel = puck_vel.sub(normal.scale((1.0 + RESTITUTION_MALLET) * vn));
-                cap_speed(puck_vel, MAX_PUCK_SPEED);
-                emit_impact(
-                    audio,
-                    AudioCommand::PuckMalletImpact {
-                        intensity: (impact_speed / MAX_PUCK_SPEED).clamp(0.08, 1.0),
-                        pan: puck_pos.x.clamp(-1.0, 1.0),
-                    },
-                );
-            }
+            Self::apply_mallet_collision_impulse(puck_vel, mallet_vel, normal, puck_pos.x, audio);
         }
     }
 
@@ -910,6 +940,11 @@ pub fn interpolate_air_hockey(
     }
 }
 
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn cap_speed(v: &mut Vec2, max_speed: f32) {
     let l = v.len();
     if l > max_speed {
@@ -1314,5 +1349,86 @@ mod tests {
         assert_eq!(game.score_left, 1);
         assert_eq!(game.score_right, 0);
         assert_eq!(game.phase, MatchPhase::GoalPause);
+    }
+
+    #[test]
+    fn gentle_push_accelerates_stationary_puck_at_pusher_speed() {
+        let mut game = AirHockeyGame::with_seed(17);
+        game.start(&two_players(), &opts(120, 0)).unwrap();
+
+        // Stationary puck on left half; left mallet approaches gently at 0.40 units/s
+        // with realistic 60 Hz phone touch updates (every 2 server ticks at 120 Hz).
+        game.right.pos = Vec2::new(0.65, 0.35);
+        game.right.target = game.right.pos;
+        game.puck_pos = Vec2::new(-0.30, 0.0);
+        game.puck_vel = Vec2::ZERO;
+
+        let push_speed = 0.40_f32;
+        let mut finger_x = -0.48_f32;
+        game.left.pos = Vec2::new(finger_x, 0.0);
+        game.left.target = game.left.pos;
+
+        let dt = 1.0 / 120.0;
+        let mut peak_puck_vx = 0.0_f32;
+        for tick in 0..50 {
+            if tick % 2 == 0 {
+                finger_x += push_speed * (2.0 * dt);
+                game.left.set_target_world(finger_x, 0.0);
+            }
+            game.tick(dt);
+            peak_puck_vx = peak_puck_vx.max(game.puck_vel.x);
+        }
+
+        assert!(
+            peak_puck_vx >= push_speed * 0.85 && peak_puck_vx <= push_speed * 1.20,
+            "gentle push at {:.2} units/s should accelerate stationary puck to ~pusher speed, got {:.3}",
+            push_speed,
+            peak_puck_vx
+        );
+    }
+
+    #[test]
+    fn hard_strike_launches_puck_faster_than_gentle_push() {
+        let mut game = AirHockeyGame::with_seed(19);
+        game.start(&two_players(), &opts(120, 0)).unwrap();
+
+        game.right.pos = Vec2::new(0.65, 0.35);
+        game.right.target = game.right.pos;
+        game.puck_pos = Vec2::new(-0.25, 0.0);
+        game.puck_vel = Vec2::ZERO;
+
+        game.left.pos = Vec2::new(-0.60, 0.0);
+        game.left.set_target_world(-MALLET_RADIUS, 0.0);
+
+        for _ in 0..25 {
+            game.tick(1.0 / 120.0);
+        }
+        assert!(
+            game.puck_vel.x > 2.2,
+            "fast strike should launch puck crisply, got vx={:.3}",
+            game.puck_vel.x
+        );
+    }
+
+    #[test]
+    fn stationary_mallet_rebounds_fast_puck_cleanly() {
+        let mut game = AirHockeyGame::with_seed(23);
+        game.start(&two_players(), &opts(120, 0)).unwrap();
+
+        game.left.pos = Vec2::new(-0.65, 0.35);
+        game.left.target = game.left.pos;
+        game.right.pos = Vec2::new(0.45, 0.0);
+        game.right.target = game.right.pos;
+        game.puck_pos = Vec2::new(0.15, 0.0);
+        game.puck_vel = Vec2::new(2.0, 0.0);
+
+        for _ in 0..20 {
+            game.tick(1.0 / 120.0);
+        }
+        assert!(
+            game.puck_vel.x < -1.4,
+            "fast puck should rebound crisply off stationary mallet, got vx={:.3}",
+            game.puck_vel.x
+        );
     }
 }

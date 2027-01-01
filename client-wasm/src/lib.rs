@@ -528,21 +528,29 @@ fn render_air_hockey_pad(
     update_live_hud(state);
 }
 
+/// Centered touch sensitivity gain: inner 80% of the touch pad maps to 100%
+/// of the player's half, improving reach and avoiding Android edge-swipe zones.
+const TOUCH_SENSITIVITY_GAIN: f32 = 1.25;
+
+fn apply_touch_sensitivity(raw_norm: f32) -> f32 {
+    (0.5 + (raw_norm - 0.5) * TOUCH_SENSITIVITY_GAIN).clamp(0.0, 1.0)
+}
+
 fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<ControllerState>>) {
     let update_from_event =
         |canvas: &HtmlCanvasElement, st: &mut ControllerState, ev: &PointerEvent| {
             let rect = canvas.get_bounding_client_rect();
             let w = rect.width().max(1.0);
             let h = rect.height().max(1.0);
-            let nx = ((ev.client_x() as f64 - rect.left()) / w).clamp(0.0, 1.0) as f32;
-            let ny = ((ev.client_y() as f64 - rect.top()) / h).clamp(0.0, 1.0) as f32;
-            st.touch_x = nx;
-            st.touch_y = ny;
+            let raw_x = ((ev.client_x() as f64 - rect.left()) / w) as f32;
+            let raw_y = ((ev.client_y() as f64 - rect.top()) / h) as f32;
+            st.touch_x = apply_touch_sensitivity(raw_x);
+            st.touch_y = apply_touch_sensitivity(raw_y);
             st.touching = true;
             st.dirty_touch = true;
         };
 
-    // pointerdown
+    // pointerdown (flushes immediately so first contact has zero rAF delay)
     {
         let state = Rc::clone(state);
         let c = canvas.clone();
@@ -552,6 +560,17 @@ fn attach_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<Contro
             let mut st = state.borrow_mut();
             st.active_pointer_id = Some(ev.pointer_id());
             update_from_event(&c, &mut st, &ev);
+            if st.ws.buffered_amount() == 0 {
+                st.input_seq = st.input_seq.wrapping_add(1);
+                let input = AirHockeyInput {
+                    seq: st.input_seq,
+                    x: st.touch_x,
+                    y: st.touch_y,
+                    touching: true,
+                };
+                st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
+                st.dirty_touch = false;
+            }
         });
         let _ = canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
         cb.forget();
@@ -668,6 +687,16 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
     ctx.set_fill_style_str("#0b1224");
     ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
 
+    // Subtle inner active-zone guide reflecting TOUCH_SENSITIVITY_GAIN
+    let margin = (1.0 - (1.0 / TOUCH_SENSITIVITY_GAIN as f64)) * 0.5;
+    let gx = (w as f64) * margin;
+    let gy = (h as f64) * margin;
+    let gw = (w as f64) * (1.0 - 2.0 * margin);
+    let gh = (h as f64) * (1.0 - 2.0 * margin);
+    ctx.set_stroke_style_str("#1e293b");
+    ctx.set_line_width(2.0);
+    ctx.stroke_rect(gx, gy, gw, gh);
+
     // Subtle centerline indicator along right edge (for Left player) or left edge (for Right player)
     let accent = match side {
         Side::Left => "#22d3ee",
@@ -675,13 +704,13 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
     };
     ctx.set_fill_style_str(accent);
     match side {
-        Side::Left => ctx.fill_rect((w as f64) - 6.0, 0.0, 6.0, h as f64),
-        Side::Right => ctx.fill_rect(0.0, 0.0, 6.0, h as f64),
+        Side::Left => ctx.fill_rect(gx + gw - 5.0, gy, 5.0, gh),
+        Side::Right => ctx.fill_rect(gx, gy, 5.0, gh),
     }
 
-    // Touch mallet reticle
-    let px = (nx as f64) * (w as f64);
-    let py = (ny as f64) * (h as f64);
+    // Touch mallet reticle mapped inside the active-zone guide
+    let px = gx + (nx as f64) * gw;
+    let py = gy + (ny as f64) * gh;
     let r = if touching { 42.0 } else { 30.0 };
 
     ctx.begin_path();
