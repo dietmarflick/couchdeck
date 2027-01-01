@@ -51,9 +51,22 @@ See the Architecture Decision Records for detailed rationale:
 
 ## Testing & Development Setup on Surface Pro (Snapdragon X Elite) + WSL2 Ubuntu
 
-A Surface Pro with Snapdragon X Elite runs **ARM64 (`aarch64`)**, so WSL2 Ubuntu compiles and runs native `aarch64` Rust binaries at full speed!
+A Surface Pro with Snapdragon X Elite runs **ARM64 (`aarch64`)**, so WSL2 Ubuntu can both run the prebuilt `aarch64` release binary directly and compile native Rust/WASM builds at full speed!
 
-### 1. Install build tools in WSL2 Ubuntu
+### Option A — Quick Test Without Installing Rust (Prebuilt `aarch64` Release)
+To test immediately in WSL2 without setting up Rust or WASM toolchains, download the latest GitHub Release binary (after enabling WSL2 mirrored networking + firewall rule in Step 2 below):
+```bash
+gh release download -R dietmarflick/couchdeck -p 'couchdeck-aarch64-unknown-linux-gnu*'
+sha256sum -c couchdeck-aarch64-unknown-linux-gnu.sha256
+chmod +x couchdeck-aarch64-unknown-linux-gnu
+./couchdeck-aarch64-unknown-linux-gnu --headless --port 8080 --host-ip <YOUR_WIFI_LAN_IP>
+```
+Then open `http://localhost:8080/tv` in your Surface Pro browser and scan the **Host QR code** with your phone!
+*(You can also pin a specific version, e.g. `gh release download v0.1.0 -R dietmarflick/couchdeck -p 'couchdeck-aarch64-unknown-linux-gnu*'`.)*
+
+### Option B — Full Development & Build Setup
+
+#### 1. Install build tools in WSL2 Ubuntu
 ```bash
 sudo apt update && sudo apt install -y build-essential pkg-config curl git
 
@@ -73,7 +86,7 @@ WBG_VER="$(cargo tree -p couchdeck-client-wasm -e normal -i wasm-bindgen --depth
 cargo install --locked wasm-bindgen-cli --version "$WBG_VER"
 ```
 
-### 2. Enable WSL2 Mirrored Networking (so your phone on Wi-Fi can scan the QR code!)
+#### 2. Enable WSL2 Mirrored Networking (so your phone on Wi-Fi can scan the QR code!)
 On Windows, create or edit `C:\Users\<YourUser>\.wslconfig`:
 ```ini
 [wsl2]
@@ -89,7 +102,7 @@ New-NetFirewallRule -DisplayName "CouchDeck 8080" -Direction Inbound -LocalPort 
 ```
 *(Alternatively, pass `--host-ip <your-windows-wifi-ip>` if auto-detection picks a virtual adapter.)*
 
-### 3. Build the full single binary (WASM + Server) and run tests
+#### 3. Build the full single binary (WASM + Server) and run tests
 ```bash
 # Run all unit & simulation tests
 cargo test -p protocol -p couchdeck-server
@@ -98,7 +111,7 @@ cargo test -p protocol -p couchdeck-server
 ./scripts/build-release.sh
 ```
 
-### 4. Run locally on WSL2 and play with your phone!
+#### 4. Run locally on WSL2 and play with your phone!
 Because WSL2 does not expose HDMI DRM/KMS directly, run in `--headless` mode and open the built-in `/tv` spectator view in Windows Edge/Chrome:
 ```bash
 ./target/release/couchdeck --headless --port 8080 --host-ip <YOUR_WIFI_LAN_IP>
