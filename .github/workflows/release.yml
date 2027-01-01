@@ -21,17 +21,22 @@ jobs:
   build-release:
     name: Build & Publish aarch64-unknown-linux-gnu
     runs-on: ubuntu-24.04-arm
-    # Debian 12 (Bookworm, glibc 2.36) guarantees compatibility with
-    # Raspberry Pi OS 64-bit Bookworm and Trixie.
+    # Debian 11 (Bullseye, glibc 2.31) guarantees compatibility across
+    # DietPi / Raspberry Pi OS 64-bit Bullseye, Bookworm, and Trixie.
     container:
-      image: rust:1-bookworm
+      image: debian:bullseye
 
     steps:
+      - name: Install build essentials & Rust toolchain (glibc 2.31)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --target wasm32-unknown-unknown
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Add wasm32-unknown-unknown target
-        run: rustup target add wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
         uses: swatinem/rust-cache@v2
@@ -50,6 +55,15 @@ jobs:
           ./scripts/build-release.sh
           test -s server/web-dist/pkg/couchdeck_client_bg.wasm
           test -x target/release/couchdeck
+
+      - name: Verify glibc <= 2.31 compatibility
+        run: |
+          MAX_GLIBC="$(objdump -T target/release/couchdeck | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)"
+          echo "Max required glibc symbol: ${MAX_GLIBC}"
+          if objdump -T target/release/couchdeck | grep -qE 'GLIBC_2\.(3[2-9]|[4-9][0-9])'; then
+            echo "ERROR: Binary requires glibc > 2.31!" >&2
+            exit 1
+          fi
 
       - name: Package release asset & SHA-256 checksum
         run: |
