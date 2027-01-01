@@ -1,4 +1,5 @@
 pub mod air_hockey;
+pub mod battleship;
 pub mod top_down_racer;
 
 use protocol::{
@@ -31,6 +32,16 @@ pub enum AudioCommand {
     LapCompleted { final_lap: bool },
     /// Continuous racing engine hum & off-track gravel texture.
     EngineHum { total_speed: f32, off_track: f32 },
+    /// Naval cannon launch boom.
+    CannonFire { pan: f32 },
+    /// Water splash when a Battleship shot misses.
+    WaterSplash { pan: f32 },
+    /// Explosive hull impact on a Battleship hit.
+    ShipHit { pan: f32 },
+    /// Dramatic sinking explosion & naval horn when a ship goes down.
+    ShipSunk { pan: f32 },
+    /// Crisp sonar click when placing/locking Battleship fleet.
+    PlacementClick,
     /// Silence continuous generators (e.g. when returning to lobby).
     SilenceContinuous,
 }
@@ -68,6 +79,10 @@ pub trait Minigame: Send {
     fn handle_input(&mut self, player_id: PlayerId, input: GameInput);
     fn tick(&mut self, dt_secs: f32) -> GameTickOutput;
     fn hud_snapshot(&self) -> GameHudSnapshot;
+    /// Per-player private HUD snapshot hook (used by imperfect-information games like Battleship).
+    fn hud_snapshot_for_player(&self, _player_id: PlayerId) -> GameHudSnapshot {
+        self.hud_snapshot()
+    }
     fn render_snapshot(&self) -> GameRenderSnapshot;
     fn is_finished(&self) -> Option<MatchOutcome>;
 }
@@ -79,6 +94,7 @@ impl GameRegistry {
         vec![
             air_hockey::AirHockeyGame::metadata_static(),
             top_down_racer::TopDownRacerGame::metadata_static(),
+            battleship::BattleshipGame::metadata_static(),
         ]
     }
 
@@ -86,6 +102,7 @@ impl GameRegistry {
         match id {
             GameId::AirHockey => air_hockey::AirHockeyGame::metadata_static(),
             GameId::TopDownRacer => top_down_racer::TopDownRacerGame::metadata_static(),
+            GameId::Battleship => battleship::BattleshipGame::metadata_static(),
         }
     }
 
@@ -101,6 +118,7 @@ impl GameRegistry {
         match id {
             GameId::AirHockey => Box::new(air_hockey::AirHockeyGame::new()),
             GameId::TopDownRacer => Box::new(top_down_racer::TopDownRacerGame::new()),
+            GameId::Battleship => Box::new(battleship::BattleshipGame::new()),
         }
     }
 }

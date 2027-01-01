@@ -185,6 +185,13 @@ impl AppRuntime {
             needs_name: outcome.needs_name,
             layout,
         });
+        if core.lobby.phase == LobbyPhase::Playing {
+            if let Some(game) = core.active_game.as_ref() {
+                let _ = tx.send(ServerMessage::GameHudUpdate(
+                    game.hud_snapshot_for_player(outcome.player_id),
+                ));
+            }
+        }
         core.clients.insert(outcome.player_id, tx);
 
         self.broadcast_lobby_locked(&core);
@@ -261,6 +268,9 @@ impl AppRuntime {
                                             layout: game.layout_for_seat(slot.seat),
                                             hud_hint: meta.hud_hint.clone(),
                                         });
+                                        let _ = tx.send(ServerMessage::GameHudUpdate(
+                                            game.hud_snapshot_for_player(slot.id),
+                                        ));
                                     }
                                 }
                                 core.last_outcome = None;
@@ -299,8 +309,13 @@ impl AppRuntime {
                     }
                 }
                 ClientMessage::GameInput(input) => {
+                    let is_discrete = matches!(input, GameInput::Battleship(_));
                     if let Some(game) = core.active_game.as_mut() {
                         game.handle_input(player_id, input);
+                    }
+                    if is_discrete {
+                        self.broadcast_hud_locked(&core);
+                        self.publish_tv_locked(&core, None);
                     }
                 }
                 ClientMessage::Ping { client_time_ms } => {
@@ -372,28 +387,21 @@ impl AppRuntime {
                         break;
                     }
 
-                    let (prev_render, tick_out, hud_snap) = {
+                    let (prev_render, tick_out, send_hud) = {
                         let Some(game) = core.active_game.as_mut() else {
                             break;
                         };
                         let prev = game.render_snapshot();
                         let out = game.tick(SIM_DT);
-                        let hud = if tick_count.is_multiple_of(8) {
-                            Some(game.hud_snapshot())
-                        } else {
-                            None
-                        };
-                        (prev, out, hud)
+                        (prev, out, tick_count.is_multiple_of(8))
                     };
 
                     for cmd in tick_out.audio_commands {
                         runtime.audio.send(cmd);
                     }
 
-                    if let Some(hud) = hud_snap {
-                        for tx in core.clients.values() {
-                            let _ = tx.send(ServerMessage::GameHudUpdate(hud.clone()));
-                        }
+                    if send_hud {
+                        runtime.broadcast_hud_locked(&core);
                     }
 
                     if let Some(outcome) = tick_out.finished {
@@ -426,6 +434,17 @@ impl AppRuntime {
         let snap = core.lobby.snapshot();
         for tx in core.clients.values() {
             let _ = tx.send(ServerMessage::LobbyUpdate(snap.clone()));
+        }
+    }
+
+    fn broadcast_hud_locked(&self, core: &SessionCore) {
+        let Some(game) = core.active_game.as_ref() else {
+            return;
+        };
+        for (&pid, tx) in &core.clients {
+            let _ = tx.send(ServerMessage::GameHudUpdate(
+                game.hud_snapshot_for_player(pid),
+            ));
         }
     }
 

@@ -4,6 +4,7 @@ use std::f32::consts::{PI, TAU};
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
 const MAX_VOICES: usize = 12;
+const MAX_NAVAL_VOICES: usize = 4;
 
 /// Inharmonic modal ratios producing a bright metallic puck ring.
 const METALLIC_RATIOS: [f32; 5] = [1.0, 2.756, 5.404, 8.933, 13.34];
@@ -239,10 +240,185 @@ impl EngineChannel {
     }
 }
 
+/// Zero-allocation naval SFX voice for Battleship (cannon boom, water splash,
+/// explosion rumble, sinking klaxon, and sonar placement ping).
+#[derive(Debug, Clone, Copy)]
+struct NavalVoice {
+    active: bool,
+    tone_phase: f32,
+    tone_phase_b: f32,
+    freq: f32,
+    freq_end: f32,
+    freq_decay: f32,
+    tone_amp: f32,
+    tone_decay: f32,
+    horn_amp: f32,
+    horn_decay: f32,
+    noise_amp: f32,
+    noise_decay: f32,
+    filter_cutoff: f32,
+    filter_end: f32,
+    filter_decay: f32,
+    use_bandpass: bool,
+    svf_low: f32,
+    svf_band: f32,
+    pan: f32,
+}
+
+impl NavalVoice {
+    const INACTIVE: Self = Self {
+        active: false,
+        tone_phase: 0.0,
+        tone_phase_b: 0.0,
+        freq: 100.0,
+        freq_end: 40.0,
+        freq_decay: 0.999,
+        tone_amp: 0.0,
+        tone_decay: 0.999,
+        horn_amp: 0.0,
+        horn_decay: 0.999,
+        noise_amp: 0.0,
+        noise_decay: 0.999,
+        filter_cutoff: 800.0,
+        filter_end: 300.0,
+        filter_decay: 0.999,
+        use_bandpass: false,
+        svf_low: 0.0,
+        svf_band: 0.0,
+        pan: 0.0,
+    };
+
+    fn reset_filters(&mut self, pan: f32) {
+        self.active = true;
+        self.tone_phase = 0.0;
+        self.tone_phase_b = 0.0;
+        self.horn_amp = 0.0;
+        self.horn_decay = 0.99;
+        self.svf_low = 0.0;
+        self.svf_band = 0.0;
+        self.pan = pan.clamp(-1.0, 1.0);
+    }
+
+    fn trigger_cannon(&mut self, pan: f32) {
+        self.reset_filters(pan);
+        self.freq = 145.0;
+        self.freq_end = 38.0;
+        self.freq_decay = (-1.0 / (0.09 * SAMPLE_RATE)).exp();
+        self.tone_amp = 0.58;
+        self.tone_decay = (-1.0 / (0.14 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.42;
+        self.noise_decay = (-1.0 / (0.11 * SAMPLE_RATE)).exp();
+        self.filter_cutoff = 520.0;
+        self.filter_end = 180.0;
+        self.filter_decay = (-1.0 / (0.12 * SAMPLE_RATE)).exp();
+        self.use_bandpass = false;
+    }
+
+    fn trigger_splash(&mut self, pan: f32) {
+        self.reset_filters(pan);
+        self.freq = 320.0;
+        self.freq_end = 180.0;
+        self.freq_decay = (-1.0 / (0.08 * SAMPLE_RATE)).exp();
+        self.tone_amp = 0.14;
+        self.tone_decay = (-1.0 / (0.06 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.52;
+        self.noise_decay = (-1.0 / (0.26 * SAMPLE_RATE)).exp();
+        self.filter_cutoff = 1700.0;
+        self.filter_end = 420.0;
+        self.filter_decay = (-1.0 / (0.20 * SAMPLE_RATE)).exp();
+        self.use_bandpass = true;
+    }
+
+    fn trigger_explosion(&mut self, pan: f32, heavy: bool) {
+        self.reset_filters(pan);
+        self.freq = if heavy { 115.0 } else { 180.0 };
+        self.freq_end = if heavy { 32.0 } else { 46.0 };
+        self.freq_decay = (-1.0 / ((if heavy { 0.35 } else { 0.16 }) * SAMPLE_RATE)).exp();
+        self.tone_amp = if heavy { 0.62 } else { 0.52 };
+        self.tone_decay = (-1.0 / ((if heavy { 0.55 } else { 0.24 }) * SAMPLE_RATE)).exp();
+        self.noise_amp = if heavy { 0.60 } else { 0.48 };
+        self.noise_decay = (-1.0 / ((if heavy { 0.65 } else { 0.28 }) * SAMPLE_RATE)).exp();
+        self.filter_cutoff = if heavy { 680.0 } else { 900.0 };
+        self.filter_end = 140.0;
+        self.filter_decay = (-1.0 / ((if heavy { 0.45 } else { 0.22 }) * SAMPLE_RATE)).exp();
+        self.use_bandpass = false;
+        if heavy {
+            self.horn_amp = 0.28;
+            self.horn_decay = (-1.0 / (0.72 * SAMPLE_RATE)).exp();
+        }
+    }
+
+    fn trigger_sonar_click(&mut self) {
+        self.reset_filters(0.0);
+        self.freq = 980.0;
+        self.freq_end = 940.0;
+        self.freq_decay = (-1.0 / (0.04 * SAMPLE_RATE)).exp();
+        self.tone_amp = 0.24;
+        self.tone_decay = (-1.0 / (0.055 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.0;
+        self.noise_decay = 0.99;
+        self.filter_cutoff = 1200.0;
+        self.filter_end = 1200.0;
+        self.filter_decay = 1.0;
+        self.use_bandpass = false;
+    }
+
+    fn next_sample(&mut self, noise: f32) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 0.0);
+        }
+
+        let mut mono = 0.0_f32;
+
+        if self.tone_amp > 1e-4 {
+            self.freq = self.freq_end + (self.freq - self.freq_end) * self.freq_decay;
+            self.tone_phase = (self.tone_phase + TAU * self.freq / SAMPLE_RATE) % TAU;
+            mono += self.tone_phase.sin() * self.tone_amp;
+            self.tone_amp *= self.tone_decay;
+        }
+
+        if self.horn_amp > 1e-4 {
+            // Deep detuned brass-like sinking klaxon
+            self.tone_phase_b = (self.tone_phase_b + 185.0 / SAMPLE_RATE) % 1.0;
+            let saw = self.tone_phase_b * 2.0 - 1.0;
+            mono += saw * self.horn_amp * 0.45;
+            self.horn_amp *= self.horn_decay;
+        }
+
+        if self.noise_amp > 1e-4 {
+            self.filter_cutoff =
+                self.filter_end + (self.filter_cutoff - self.filter_end) * self.filter_decay;
+            let f = 2.0 * (PI * self.filter_cutoff.min(SAMPLE_RATE * 0.22) / SAMPLE_RATE).sin();
+            let q_damp = if self.use_bandpass { 0.38 } else { 0.72 };
+            let high = noise - self.svf_low - q_damp * self.svf_band;
+            self.svf_band = (self.svf_band + f * high).clamp(-4.0, 4.0);
+            self.svf_low = (self.svf_low + f * self.svf_band).clamp(-4.0, 4.0);
+
+            let filtered = if self.use_bandpass {
+                self.svf_band
+            } else {
+                self.svf_low
+            };
+            mono += filtered * self.noise_amp;
+            self.noise_amp *= self.noise_decay;
+        }
+
+        if self.tone_amp < 1e-4 && self.noise_amp < 1e-4 && self.horn_amp < 1e-4 {
+            self.active = false;
+        }
+
+        let left_gain = ((1.0 - self.pan) * 0.5).sqrt();
+        let right_gain = ((1.0 + self.pan) * 0.5).sqrt();
+        (mono * left_gain, mono * right_gain)
+    }
+}
+
 /// Pure-Rust real-time DSP synthesizer (zero heap allocations in `render_interleaved_i16`).
 pub struct SynthEngine {
     voices: [ModalVoice; MAX_VOICES],
     next_voice: usize,
+    naval_voices: [NavalVoice; MAX_NAVAL_VOICES],
+    next_naval_voice: usize,
     left_whoosh: WhooshChannel,
     right_whoosh: WhooshChannel,
     engine: EngineChannel,
@@ -260,6 +436,8 @@ impl SynthEngine {
         Self {
             voices: [ModalVoice::INACTIVE; MAX_VOICES],
             next_voice: 0,
+            naval_voices: [NavalVoice::INACTIVE; MAX_NAVAL_VOICES],
+            next_naval_voice: 0,
             left_whoosh: WhooshChannel::new(-0.55),
             right_whoosh: WhooshChannel::new(0.55),
             engine: EngineChannel::new(),
@@ -334,6 +512,23 @@ impl SynthEngine {
             } => {
                 self.engine.set_state(total_speed, off_track);
             }
+            AudioCommand::CannonFire { pan } => {
+                self.alloc_naval_voice().trigger_cannon(pan);
+            }
+            AudioCommand::WaterSplash { pan } => {
+                self.alloc_naval_voice().trigger_splash(pan);
+            }
+            AudioCommand::ShipHit { pan } => {
+                self.alloc_naval_voice().trigger_explosion(pan, false);
+                self.alloc_voice().trigger_metallic(240.0, 0.72, pan, 0.20);
+            }
+            AudioCommand::ShipSunk { pan } => {
+                self.alloc_naval_voice().trigger_explosion(pan, true);
+                self.alloc_voice().trigger_chime(220.0, pan);
+            }
+            AudioCommand::PlacementClick => {
+                self.alloc_naval_voice().trigger_sonar_click();
+            }
             AudioCommand::SilenceContinuous => {
                 self.left_whoosh.set_speed(0.0);
                 self.right_whoosh.set_speed(0.0);
@@ -351,6 +546,14 @@ impl SynthEngine {
             for v in &mut self.voices {
                 if v.active {
                     let (vl, vr) = v.next_sample(noise);
+                    l += vl;
+                    r += vr;
+                }
+            }
+
+            for nv in &mut self.naval_voices {
+                if nv.active {
+                    let (vl, vr) = nv.next_sample(noise);
                     l += vl;
                     r += vr;
                 }
@@ -386,6 +589,12 @@ impl SynthEngine {
         let idx = self.next_voice % MAX_VOICES;
         self.next_voice = self.next_voice.wrapping_add(1);
         &mut self.voices[idx]
+    }
+
+    fn alloc_naval_voice(&mut self) -> &mut NavalVoice {
+        let idx = self.next_naval_voice % MAX_NAVAL_VOICES;
+        self.next_naval_voice = self.next_naval_voice.wrapping_add(1);
+        &mut self.naval_voices[idx]
     }
 
     fn next_u32(&mut self) -> u32 {
@@ -479,5 +688,23 @@ mod tests {
         synth.render_stereo_f32(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         assert!(rms(&buf) > 0.02, "expected audible racing synth output");
+    }
+
+    #[test]
+    fn battleship_audio_cues_produce_bounded_signal() {
+        let mut synth = SynthEngine::new();
+        for cmd in [
+            AudioCommand::PlacementClick,
+            AudioCommand::CannonFire { pan: -0.4 },
+            AudioCommand::WaterSplash { pan: 0.4 },
+            AudioCommand::ShipHit { pan: 0.4 },
+            AudioCommand::ShipSunk { pan: -0.4 },
+        ] {
+            synth.handle_command(cmd);
+            let mut buf = vec![0.0_f32; 2048];
+            synth.render_stereo_f32(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(rms(&buf) > 0.01, "expected audible output for {:?}", cmd);
+        }
     }
 }
