@@ -1,48 +1,77 @@
+use crate::admin::{AdminAuth, LoginError, ADMIN_COOKIE_NAME};
 use crate::assets::lookup_asset;
+use crate::engine::EngineController;
 use crate::runtime::AppRuntime;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use protocol::{decode, encode, ClientMessage, ServerMessage};
 use qrcode::{Color, QrCode};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-pub fn build_router(runtime: AppRuntime) -> Router {
+#[derive(Clone)]
+pub struct WebState {
+    pub runtime: AppRuntime,
+    pub engine: Arc<EngineController>,
+    pub admin: Arc<AdminAuth>,
+}
+
+pub fn build_router(state: WebState) -> Router {
     Router::new()
-        .route("/", get(serve_index))
+        .route("/", get(serve_root))
+        .route("/admin", get(serve_admin_page))
         .route("/tv", get(serve_tv_page))
         .route("/health", get(serve_health))
         .route("/api/qr.svg", get(serve_qr_svg))
         .route("/api/tracks.json", get(serve_tracks_json))
+        .route("/api/admin/status", get(serve_admin_status))
+        .route("/api/admin/login", post(serve_admin_login))
+        .route("/api/admin/logout", post(serve_admin_logout))
+        .route("/api/admin/start", post(serve_admin_start))
+        .route("/api/admin/stop", post(serve_admin_stop))
         .route("/ws", get(ws_controller_upgrade))
         .route("/ws/tv", get(ws_tv_upgrade))
         .route("/{*path}", get(serve_static))
-        .with_state(runtime)
+        .with_state(state)
 }
 
 /// Starts the Axum server with `TCP_NODELAY` enabled on every accepted client
 /// socket to minimize WebSocket input latency on LAN Wi-Fi.
-pub async fn serve(bind_addr: SocketAddr, runtime: AppRuntime) -> Result<(), std::io::Error> {
+pub async fn serve(bind_addr: SocketAddr, state: WebState) -> Result<(), std::io::Error> {
     let listener = TcpListener::bind(bind_addr).await?;
-    let router = build_router(runtime);
+    let router = build_router(state);
 
-    // Axum 0.8 `serve` uses tokio TcpListener directly; enable TCP_NODELAY via
-    // socket2 listener option so accepted sockets inherit low-latency behavior.
     let sock_ref = socket2::SockRef::from(&listener);
     let _ = sock_ref.set_tcp_nodelay(true);
 
     axum::serve(listener, router).await
 }
 
-async fn serve_index() -> Response {
-    asset_response("index.html")
+/// `/?token=...` (scanned from TV QR) serves the mobile WASM controller (`index.html`).
+/// Opening `http://<pi-ip>:8811/` directly serves the Admin standby/control portal (`admin.html`).
+async fn serve_root(Query(params): Query<HashMap<String, String>>) -> Response {
+    if params
+        .get("token")
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false)
+    {
+        asset_response("index.html")
+    } else {
+        asset_response("admin.html")
+    }
+}
+
+async fn serve_admin_page() -> Response {
+    asset_response("admin.html")
 }
 
 async fn serve_tv_page() -> Response {
@@ -68,11 +97,12 @@ fn asset_response(path: &str) -> Response {
     }
 }
 
-async fn serve_health(State(runtime): State<AppRuntime>) -> impl IntoResponse {
-    let tv = runtime.current_tv_snapshot();
+async fn serve_health(State(state): State<WebState>) -> impl IntoResponse {
+    let tv = state.runtime.current_tv_snapshot();
     Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "engine_running": tv.engine_running,
         "phase": format!("{:?}", tv.lobby.phase),
         "players": tv.lobby.players.len(),
         "selected_game": tv.lobby.selected_game.display_name(),
@@ -81,6 +111,126 @@ async fn serve_health(State(runtime): State<AppRuntime>) -> impl IntoResponse {
 
 async fn serve_tracks_json() -> impl IntoResponse {
     Json(protocol::tracks::all_tracks())
+}
+
+fn cookie_header_str(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+}
+
+async fn build_admin_status_json(state: &WebState, authenticated: bool) -> serde_json::Value {
+    let tv = state.runtime.current_tv_snapshot();
+    let host_url = if authenticated && tv.engine_running {
+        let (h_url, _) = state.runtime.tokens_and_urls().await;
+        Some(h_url)
+    } else {
+        None
+    };
+
+    serde_json::json!({
+        "authenticated": authenticated,
+        "password_configured": state.admin.is_configured(),
+        "engine_running": tv.engine_running,
+        "version": env!("CARGO_PKG_VERSION"),
+        "phase": format!("{:?}", tv.lobby.phase),
+        "selected_game": tv.lobby.selected_game.display_name(),
+        "players": tv.lobby.players.len(),
+        "host_url": host_url,
+    })
+}
+
+async fn serve_admin_status(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let authed = state
+        .admin
+        .is_authenticated_cookie(cookie_header_str(&headers));
+    let body = build_admin_status_json(&state, authed).await;
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    password: String,
+}
+
+async fn serve_admin_login(
+    State(state): State<WebState>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    match state.admin.login(&req.password) {
+        Ok(token) => {
+            let cookie = format!(
+                "{}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400",
+                ADMIN_COOKIE_NAME, token
+            );
+            let mut resp =
+                (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+            if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        Err(LoginError::NotConfigured) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "Master password is not configured." })),
+        )
+            .into_response(),
+        Err(LoginError::RateLimited) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(
+                serde_json::json!({ "error": "Too many failed attempts. Please wait 30 seconds." }),
+            ),
+        )
+            .into_response(),
+        Err(LoginError::InvalidPassword) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Invalid master password." })),
+        )
+            .into_response(),
+    }
+}
+
+async fn serve_admin_logout(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    state.admin.logout_cookie(cookie_header_str(&headers));
+    let clear_cookie = format!(
+        "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        ADMIN_COOKIE_NAME
+    );
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn serve_admin_start(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if !state
+        .admin
+        .is_authenticated_cookie(cookie_header_str(&headers))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        )
+            .into_response();
+    }
+    state.engine.start().await;
+    let body = build_admin_status_json(&state, true).await;
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn serve_admin_stop(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if !state
+        .admin
+        .is_authenticated_cookie(cookie_header_str(&headers))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        )
+            .into_response();
+    }
+    state.engine.stop(true).await;
+    let body = build_admin_status_json(&state, true).await;
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -121,11 +271,8 @@ async fn serve_qr_svg(Query(query): Query<QrQuery>) -> Response {
     resp
 }
 
-async fn ws_controller_upgrade(
-    ws: WebSocketUpgrade,
-    State(runtime): State<AppRuntime>,
-) -> Response {
-    ws.on_upgrade(move |socket| handle_controller_ws(socket, runtime))
+async fn ws_controller_upgrade(ws: WebSocketUpgrade, State(state): State<WebState>) -> Response {
+    ws.on_upgrade(move |socket| handle_controller_ws(socket, state.runtime))
 }
 
 async fn handle_controller_ws(socket: WebSocket, runtime: AppRuntime) {
@@ -140,6 +287,7 @@ async fn handle_controller_ws(socket: WebSocket, runtime: AppRuntime) {
                 }
             }
         }
+        let _ = ws_tx.send(Message::Close(None)).await;
     });
 
     let mut player_id = None;
@@ -192,15 +340,15 @@ async fn handle_controller_ws(socket: WebSocket, runtime: AppRuntime) {
     if let Some(pid) = player_id {
         runtime.handle_disconnect(pid).await;
     }
-    writer.abort();
+    drop(out_tx);
+    let _ = writer.await;
 }
 
-async fn ws_tv_upgrade(ws: WebSocketUpgrade, State(runtime): State<AppRuntime>) -> Response {
-    ws.on_upgrade(move |socket| handle_tv_ws(socket, runtime))
+async fn ws_tv_upgrade(ws: WebSocketUpgrade, State(state): State<WebState>) -> Response {
+    ws.on_upgrade(move |socket| handle_tv_ws(socket, state.runtime))
 }
 
 async fn handle_tv_ws(mut socket: WebSocket, runtime: AppRuntime) {
-    // Immediately send current TV snapshot on connect.
     if let Ok(initial) = serde_json::to_string(&runtime.current_tv_snapshot()) {
         if socket.send(Message::Text(initial.into())).await.is_err() {
             return;
@@ -227,5 +375,86 @@ async fn handle_tv_ws(mut socket: WebSocket, runtime: AppRuntime) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::AudioHandle;
+    use crate::engine::EngineOptions;
+
+    fn test_state() -> WebState {
+        let audio = AudioHandle::detached();
+        let (runtime, tv_scene, tv_wakeup) =
+            AppRuntime::new("http://127.0.0.1:8811".into(), audio.clone());
+        let engine = EngineController::new(
+            runtime.clone(),
+            tv_scene,
+            tv_wakeup,
+            audio,
+            EngineOptions {
+                headless: true,
+                drm_device: None,
+                no_audio: true,
+            },
+        );
+        let admin = Arc::new(AdminAuth::from_config(None, Some("secret123")).unwrap());
+        WebState {
+            runtime,
+            engine,
+            admin,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_require_login_and_control_engine() {
+        let state = test_state();
+
+        // Unauthenticated start -> 401
+        let resp = serve_admin_start(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.engine.is_running());
+
+        // Login with wrong password -> 401
+        let bad = serve_admin_login(
+            State(state.clone()),
+            Json(LoginRequest {
+                password: "wrong".into(),
+            }),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Login with right password -> 200 + Set-Cookie
+        let ok = serve_admin_login(
+            State(state.clone()),
+            Json(LoginRequest {
+                password: "secret123".into(),
+            }),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let set_cookie = ok
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap();
+
+        let mut authed_headers = HeaderMap::new();
+        authed_headers.insert(header::COOKIE, HeaderValue::from_str(cookie_pair).unwrap());
+
+        // Start engine -> 200 & running
+        let started = serve_admin_start(State(state.clone()), authed_headers.clone()).await;
+        assert_eq!(started.status(), StatusCode::OK);
+        assert!(state.engine.is_running());
+
+        // Stop engine -> 200 & standby
+        let stopped = serve_admin_stop(State(state.clone()), authed_headers.clone()).await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert!(!state.engine.is_running());
     }
 }

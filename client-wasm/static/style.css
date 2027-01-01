@@ -199,6 +199,21 @@ html, body {
   border: 1px solid #334155;
 }
 
+.btn-sleep {
+  background: transparent;
+  color: #94a3b8;
+  border: 1px solid #334155;
+  font-size: 0.9rem;
+  padding: 11px;
+}
+
+.btn-danger {
+  background: #dc2626;
+  color: #fff1f2;
+  font-size: 0.95rem;
+  padding: 12px;
+}
+
 .error-banner {
   background: #7f1d1d;
   color: #fecaca;

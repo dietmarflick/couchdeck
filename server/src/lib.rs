@@ -1,6 +1,8 @@
+pub mod admin;
 pub mod assets;
 pub mod audio;
 pub mod config;
+pub mod engine;
 pub mod games;
 pub mod lobby;
 pub mod runtime;

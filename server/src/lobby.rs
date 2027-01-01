@@ -530,9 +530,7 @@ mod tests {
         assert!(lobby.set_car_color(p2.player_id, host_color).is_err());
 
         // Switching to a free color succeeds
-        lobby
-            .set_car_color(p2.player_id, CarColor::Yellow)
-            .unwrap();
+        lobby.set_car_color(p2.player_id, CarColor::Yellow).unwrap();
         assert_eq!(
             lobby.player(p2.player_id).unwrap().car_color,
             CarColor::Yellow
@@ -547,9 +545,7 @@ mod tests {
 
         // Disconnecting p2 frees Yellow for p3
         lobby.disconnect(p2.player_id);
-        lobby
-            .set_car_color(p3.player_id, CarColor::Yellow)
-            .unwrap();
+        lobby.set_car_color(p3.player_id, CarColor::Yellow).unwrap();
         assert_eq!(
             lobby.player(p3.player_id).unwrap().car_color,
             CarColor::Yellow

@@ -61,10 +61,23 @@
       padding: 5px 12px; border-radius: 999px;
     }
     #rink { flex: 1; width: 100%; height: calc(100% - 64px); display: block; }
+    #standby-wrap {
+      flex: 1; display: none; flex-direction: column; align-items: center;
+      justify-content: center; gap: 16px; background: #020617; text-align: center; padding: 32px;
+    }
+    .standby-title { font-size: 2.2rem; font-weight: 800; letter-spacing: 0.14em; color: #475569; margin: 0; }
+    .standby-sub { font-size: 1.05rem; color: #64748b; margin: 0; }
+    .standby-link { color: #38bdf8; text-decoration: none; font-weight: 700; }
   </style>
 </head>
 <body>
   <div id="root">
+    <div id="standby-wrap">
+      <h1 class="standby-title">STANDBY — DISPLAY OFF</h1>
+      <p class="standby-sub">Game engine and HDMI display are stopped (0% CPU).</p>
+      <p class="standby-sub">Open <a class="standby-link" href="/">Admin Control</a> with your master password to start.</p>
+    </div>
+
     <div id="lobby-wrap" style="display:flex; flex-direction:column; flex:1;">
       <header class="topbar">
         <div class="brand">COUCHDECK</div>
@@ -152,12 +165,24 @@
     }
 
     function updateView(snap) {
+      const standbyWrap = document.getElementById("standby-wrap");
+      const lobbyWrap = document.getElementById("lobby-wrap");
+      const arenaWrap = document.getElementById("arena-wrap");
+
+      if (snap.engine_running === false) {
+        standbyWrap.style.display = "flex";
+        lobbyWrap.style.display = "none";
+        arenaWrap.style.display = "none";
+        return;
+      }
+      standbyWrap.style.display = "none";
+
       const isPlayingAh = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
       const isPlayingRacer = snap.lobby.phase === "Playing" && snap.game && snap.game.TopDownRacer;
       const playing = Boolean(isPlayingAh || isPlayingRacer);
 
-      document.getElementById("lobby-wrap").style.display = playing ? "none" : "flex";
-      document.getElementById("arena-wrap").style.display = playing ? "flex" : "none";
+      lobbyWrap.style.display = playing ? "none" : "flex";
+      arenaWrap.style.display = playing ? "flex" : "none";
 
       if (isPlayingAh) {
         const g = snap.game.AirHockey;

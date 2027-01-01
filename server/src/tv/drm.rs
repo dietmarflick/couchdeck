@@ -21,6 +21,8 @@ const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = iowr::<DrmModeCrtc>(0xA1);
 const DRM_IOCTL_MODE_SETCRTC: libc::c_ulong = iowr::<DrmModeCrtc>(0xA2);
 const DRM_IOCTL_MODE_GETENCODER: libc::c_ulong = iowr::<DrmModeGetEncoder>(0xA6);
 const DRM_IOCTL_MODE_GETCONNECTOR: libc::c_ulong = iowr::<DrmModeGetConnector>(0xA7);
+const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = iowr::<DrmModeGetProperty>(0xAA);
+const DRM_IOCTL_MODE_SETPROPERTY: libc::c_ulong = iowr::<DrmModeConnectorSetProperty>(0xAB);
 const DRM_IOCTL_MODE_ADDFB: libc::c_ulong = iowr::<DrmModeFbCmd>(0xAE);
 const DRM_IOCTL_MODE_RMFB: libc::c_ulong = iowr::<u32>(0xAF);
 const DRM_IOCTL_MODE_PAGE_FLIP: libc::c_ulong = iowr::<DrmModeCrtcPageFlip>(0xB0);
@@ -29,6 +31,8 @@ const DRM_IOCTL_MODE_MAP_DUMB: libc::c_ulong = iowr::<DrmModeMapDumb>(0xB3);
 const DRM_IOCTL_MODE_DESTROY_DUMB: libc::c_ulong = iowr::<DrmModeDestroyDumb>(0xB4);
 
 const DRM_MODE_CONNECTED: u32 = 1;
+const DRM_MODE_DPMS_ON: u64 = 0;
+const DRM_MODE_DPMS_OFF: u64 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -160,6 +164,26 @@ struct DrmModeCrtcPageFlip {
     user_data: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmModeConnectorSetProperty {
+    value: u64,
+    prop_id: u32,
+    connector_id: u32,
+}
+
 fn drm_ioctl<T>(fd: libc::c_int, req: libc::c_ulong, data: &mut T) -> Result<(), String> {
     let rc = unsafe { libc::ioctl(fd, req, data as *mut T) };
     if rc < 0 {
@@ -262,11 +286,13 @@ pub struct DrmBackend {
     file: File,
     connector_id: u32,
     crtc_id: u32,
+    dpms_prop_id: Option<u32>,
     mode: DrmModeModeInfo,
     saved_crtc: DrmModeCrtc,
     buffers: [DumbBuffer; 2],
     front: usize,
     initialized_crtc: bool,
+    restore_on_drop: bool,
 }
 
 unsafe impl Send for DrmBackend {}
@@ -290,6 +316,46 @@ impl DrmBackend {
             }
         }
         Err(last_err)
+    }
+
+    /// One-shot HDMI power-off used when booting directly into `--standby` mode
+    /// on Raspberry Pi so the TV enters sleep immediately without spinning a TV thread.
+    pub fn power_off_standby(explicit_path: Option<&str>) {
+        match Self::open(explicit_path) {
+            Ok(mut backend) => {
+                backend.power_off();
+                tracing::info!("Standby mode: HDMI display powered off (DPMS/CRTC disabled)");
+            }
+            Err(err) => {
+                tracing::debug!("Standby HDMI power-off skipped ({})", err);
+            }
+        }
+    }
+
+    fn set_dpms(&self, state: u64) {
+        if let Some(prop_id) = self.dpms_prop_id {
+            let mut req = DrmModeConnectorSetProperty {
+                value: state,
+                prop_id,
+                connector_id: self.connector_id,
+            };
+            let _ = drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETPROPERTY, &mut req);
+        }
+    }
+
+    fn disable_crtc(&self) {
+        let mut crtc = DrmModeCrtc {
+            set_connectors_ptr: 0,
+            count_connectors: 0,
+            crtc_id: self.crtc_id,
+            fb_id: 0,
+            x: 0,
+            y: 0,
+            gamma_size: 0,
+            mode_valid: 0,
+            mode: DrmModeModeInfo::default(),
+        };
+        let _ = drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc);
     }
 
     fn try_open_card(path: &str) -> Result<Self, String> {
@@ -321,6 +387,7 @@ impl DrmBackend {
         let mut chosen_conn = None;
         let mut chosen_mode = None;
         let mut chosen_enc_id = 0u32;
+        let mut dpms_prop_id = None;
 
         for &conn_id in &connectors {
             let mut conn = DrmModeGetConnector {
@@ -343,6 +410,25 @@ impl DrmBackend {
             conn.props_ptr = props.as_mut_ptr() as u64;
             conn.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
             drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+
+            // Locate connector DPMS property for HDMI power on/off
+            for &pid in props.iter().take(conn.count_props as usize) {
+                let mut prop = DrmModeGetProperty {
+                    prop_id: pid,
+                    ..Default::default()
+                };
+                if drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop).is_ok() {
+                    let end = prop
+                        .name
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(prop.name.len());
+                    if &prop.name[..end] == b"DPMS" {
+                        dpms_prop_id = Some(pid);
+                        break;
+                    }
+                }
+            }
 
             // Prefer 1280x720 mode if advertised, otherwise preferred first mode.
             let mode = modes
@@ -409,11 +495,13 @@ impl DrmBackend {
             file,
             connector_id,
             crtc_id,
+            dpms_prop_id,
             mode,
             saved_crtc,
             buffers: [b0, b1],
             front: 0,
             initialized_crtc: false,
+            restore_on_drop: true,
         })
     }
 }
@@ -461,6 +549,7 @@ impl TvBackend for DrmBackend {
         let fb_id = self.buffers[back_idx].fb_id;
 
         if !self.initialized_crtc {
+            self.set_dpms(DRM_MODE_DPMS_ON);
             let mut conn_id = self.connector_id;
             let mut crtc = DrmModeCrtc {
                 set_connectors_ptr: &mut conn_id as *mut u32 as u64,
@@ -504,12 +593,20 @@ impl TvBackend for DrmBackend {
         self.front = back_idx;
         Ok(())
     }
+
+    fn power_off(&mut self) {
+        self.set_dpms(DRM_MODE_DPMS_OFF);
+        self.disable_crtc();
+        self.restore_on_drop = false;
+        self.initialized_crtc = false;
+    }
 }
 
 impl Drop for DrmBackend {
     fn drop(&mut self) {
         let fd = self.file.as_raw_fd();
-        if self.initialized_crtc && self.saved_crtc.mode_valid != 0 {
+        if self.restore_on_drop && self.initialized_crtc && self.saved_crtc.mode_valid != 0 {
+            self.set_dpms(DRM_MODE_DPMS_ON);
             let mut conn_id = self.connector_id;
             let mut restore = self.saved_crtc;
             restore.set_connectors_ptr = &mut conn_id as *mut u32 as u64;

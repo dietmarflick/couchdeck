@@ -32,6 +32,18 @@ pub struct ServerConfig {
     /// Disable ALSA audio output and use silent null sink.
     #[arg(long, env = "COUCHDECK_NO_AUDIO", default_value_t = false)]
     pub no_audio: bool,
+
+    /// Start in 0% CPU standby mode (game engine, audio & HDMI output off until started via Admin web UI).
+    #[arg(long, env = "COUCHDECK_STANDBY", default_value_t = false)]
+    pub standby: bool,
+
+    /// Master password for the browser Admin control portal (hashed in memory; prefer COUCHDECK_ADMIN_PASSWORD_HASH on disk).
+    #[arg(long, env = "COUCHDECK_ADMIN_PASSWORD")]
+    pub admin_password: Option<String>,
+
+    /// Salted SHA-256 master password hash (`sha256:<salt>:<hex>`) for the browser Admin control portal.
+    #[arg(long, env = "COUCHDECK_ADMIN_PASSWORD_HASH")]
+    pub admin_password_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +124,8 @@ pub fn detect_lan_ipv4_with_source() -> Option<DetectedHost> {
 
 /// Detects whether CouchDeck is running inside Windows Subsystem for Linux (WSL1/WSL2).
 pub fn is_wsl() -> bool {
-    let env_hint = std::env::var_os("WSL_DISTRO_NAME").is_some()
-        || std::env::var_os("WSL_INTEROP").is_some();
+    let env_hint =
+        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
     let proc_version = std::fs::read_to_string("/proc/version").unwrap_or_default();
     is_wsl_from_signals(env_hint, &proc_version)
 }
