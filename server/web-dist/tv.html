@@ -157,6 +157,9 @@
       latestState = JSON.parse(ev.data);
       updateView(latestState);
     };
+    window.addEventListener("resize", () => {
+      if (latestState) updateView(latestState);
+    });
 
     function formatRaceTime(secs) {
       const s = Math.max(0, secs || 0);
@@ -373,13 +376,13 @@
 
       const plist = document.getElementById("player-list");
       plist.innerHTML = snap.lobby.players.length
-        ? snap.lobby.players.map(p => {
+        ? snap.lobby.players.map((p, idx) => {
             const swatch = isRacer
               ? `<span class="color-dot" style="background:${CAR_COLORS[p.car_color] || "#ef4444"};"></span>`
               : "";
-            return `<li><span class="player-left">${swatch}<span>${escapeHtml(p.name)}</span></span><span class="pill">${p.role.toUpperCase()}</span></li>`;
+            return `<li><span class="player-left">${swatch}<span>${escapeHtml(p.name)}</span></span><span class="pill">P${idx + 1}</span></li>`;
           }).join("")
-        : `<li style="color:#64748b;">Waiting for Host to scan QR...</li>`;
+        : `<li style="color:#64748b;">Waiting for players to scan QR...</li>`;
 
       const meta = (snap.lobby.available_games || []).find(g => g.id === selGame);
       const olist = document.getElementById("option-list");

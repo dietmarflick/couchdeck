@@ -15,8 +15,8 @@ use protocol::tracks::{
 use protocol::{
     AirHockeyImpactKind, AirHockeyRenderState, BattleshipPhase, BattleshipRenderState,
     DisplayCalibration, GameId, GameOptionValue, GameRenderSnapshot, LobbyPhase, MatchPhase,
-    ObstacleShape, PlacedShip, PlayerRole, PublicCell, RacePhase, ShipOrientation, ShotOutcome,
-    Side, TopDownRacerRenderState, TvViewSnapshot,
+    ObstacleShape, PlacedShip, PublicCell, RacePhase, ShipOrientation, ShotOutcome, Side,
+    TopDownRacerRenderState, TvViewSnapshot,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -66,6 +66,9 @@ pub fn compute_calibrated_viewport(
     dst_h: usize,
     cal: DisplayCalibration,
 ) -> (usize, usize, usize, usize) {
+    if dst_w == 0 || dst_h == 0 {
+        return (0, 0, 0, 0);
+    }
     let c = cal.clamped();
     let ml = (dst_w * c.left_tenths as usize) / 1000;
     let mr = (dst_w * c.right_tenths as usize) / 1000;
@@ -385,7 +388,7 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
 
     canvas.draw_text("PLAYERS:", 645, 205, 3, 0x0038_BDF8);
     if snap.lobby.players.is_empty() {
-        canvas.draw_text("WAITING FOR HOST...", 645, 250, 2, 0x0094_A3B8);
+        canvas.draw_text("WAITING FOR PLAYERS...", 645, 250, 2, 0x0094_A3B8);
     } else {
         for (i, p) in snap.lobby.players.iter().enumerate() {
             let y = 248 + (i as i32) * 38;
@@ -396,12 +399,7 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
             } else {
                 645
             };
-            let badge = if p.role == PlayerRole::Host {
-                "[HOST]"
-            } else {
-                "[P]"
-            };
-            let line = format!("{} {}", badge, p.name);
+            let line = format!("[P{}] {}", i + 1, p.name);
             let color = if p.connected {
                 0x00E2_E8F0
             } else {
@@ -708,6 +706,40 @@ fn rasterize_air_hockey_rink() -> Vec<u32> {
     bg.pixels
 }
 
+fn blit_shifted(dst: &mut [u32], src: &[u32], w: usize, h: usize, dx: i32, dy: i32, bg_color: u32) {
+    if dx == 0 && dy == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    for dst_y in 0..h {
+        let d_off = dst_y * w;
+        let src_y = dst_y as i32 - dy;
+        if src_y < 0 || src_y >= h as i32 {
+            dst[d_off..d_off + w].fill(bg_color);
+            continue;
+        }
+        let s_off = (src_y as usize) * w;
+        if dx >= 0 {
+            let shift = (dx as usize).min(w);
+            if shift > 0 {
+                dst[d_off..d_off + shift].fill(bg_color);
+            }
+            if shift < w {
+                dst[d_off + shift..d_off + w].copy_from_slice(&src[s_off..s_off + (w - shift)]);
+            }
+        } else {
+            let shift = dx.unsigned_abs().min(w as u32) as usize;
+            let copy_len = w - shift;
+            if copy_len > 0 {
+                dst[d_off..d_off + copy_len].copy_from_slice(&src[s_off + shift..s_off + w]);
+            }
+            if shift > 0 {
+                dst[d_off + copy_len..d_off + w].fill(bg_color);
+            }
+        }
+    }
+}
+
 fn render_air_hockey(
     canvas: &mut Canvas,
     state: &AirHockeyRenderState,
@@ -716,9 +748,25 @@ fn render_air_hockey(
     if cache.rink_pixels.len() != canvas.pixels.len() {
         cache.rink_pixels = rasterize_air_hockey_rink();
     }
-    canvas.pixels.copy_from_slice(&cache.rink_pixels);
 
-    // Top HUD bar (72px tall)
+    // Deterministic micro screen-shake applied uniformly to the cached rink & dynamic entities.
+    let rink_w = 1160.0_f32;
+    let rink_h = 580.0_f32;
+    let shake_amp = state.shake_intensity.clamp(0.0, 1.0) * 7.5;
+    let shake_dx = ((state.match_elapsed_secs * 73.0).sin() * shake_amp).round() as i32;
+    let shake_dy = ((state.match_elapsed_secs * 97.0).cos() * shake_amp).round() as i32;
+
+    blit_shifted(
+        &mut canvas.pixels,
+        &cache.rink_pixels,
+        LOGICAL_W,
+        LOGICAL_H,
+        shake_dx,
+        shake_dy,
+        0x0007_0D1B,
+    );
+
+    // Top HUD bar (72px tall, stays rock-solid while rink shakes beneath it)
     canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
     canvas.fill_rect(0, 70, LOGICAL_W as i32, 2, 0x001E_293B, 1.0);
 
@@ -757,14 +805,8 @@ fn render_air_hockey(
     let timer_str = format!("{:02}:{:02}", secs / 60, secs % 60);
     canvas.draw_text(&timer_str, (LOGICAL_W as i32 / 2) + 170, 22, 3, timer_col);
 
-    // Rink viewport + deterministic micro screen-shake
-    let rink_w = 1160.0_f32;
-    let rink_h = 580.0_f32;
-    let shake_amp = state.shake_intensity.clamp(0.0, 1.0) * 7.5;
-    let shake_x = (state.match_elapsed_secs * 73.0).sin() * shake_amp;
-    let shake_y = (state.match_elapsed_secs * 97.0).cos() * shake_amp;
-    let rink_ox = (LOGICAL_W as f32 - rink_w) * 0.5 + shake_x;
-    let rink_oy = 72.0 + ((LOGICAL_H as f32 - 72.0) - rink_h) * 0.5 + shake_y;
+    let rink_ox = (LOGICAL_W as f32 - rink_w) * 0.5 + shake_dx as f32;
+    let rink_oy = 72.0 + ((LOGICAL_H as f32 - 72.0) - rink_h) * 0.5 + shake_dy as f32;
     let scale = rink_w / (2.0 * RINK_HALF_W);
 
     let to_px = |wx: f32, wy: f32| -> (f32, f32) {
@@ -2108,5 +2150,51 @@ mod tests {
         render_scene(&mut canvas, &scene, 1.0);
         assert_eq!(canvas.pixels[0], 0x0022_D3EE);
         assert!(canvas.pixels.contains(&0x00FA_CC15));
+    }
+
+    #[test]
+    fn air_hockey_screen_shake_shifts_cached_rink_in_lockstep_and_keeps_hud_fixed() {
+        let mut game = AirHockeyGame::new();
+        let players = vec![
+            PlayerSlot {
+                id: PlayerId(1),
+                name: "Left".into(),
+                seat: 0,
+                car_color: protocol::CarColor::Cyan,
+            },
+            PlayerSlot {
+                id: PlayerId(2),
+                name: "Right".into(),
+                seat: 1,
+                car_color: protocol::CarColor::Red,
+            },
+        ];
+        game.start(&players, &GameRegistry::default_options(GameId::AirHockey))
+            .unwrap();
+        let GameRenderSnapshot::AirHockey(mut state) = game.render_snapshot() else {
+            panic!("expected AirHockey snapshot");
+        };
+        state.shake_intensity = 0.0;
+        let mut canvas_still = Canvas::new(LOGICAL_W, LOGICAL_H);
+        let mut cache = TrackSurfaceCache::default();
+        render_air_hockey(&mut canvas_still, &state, &mut cache);
+
+        // Pick elapsed time where sin(t * 73) ~ +1.0 -> shake_dx > 0
+        state.shake_intensity = 1.0;
+        state.match_elapsed_secs = std::f32::consts::FRAC_PI_2 / 73.0;
+        let mut canvas_shaken = Canvas::new(LOGICAL_W, LOGICAL_H);
+        render_air_hockey(&mut canvas_shaken, &state, &mut cache);
+
+        // Top HUD bar remains identical pixel-for-pixel
+        assert_eq!(
+            &canvas_still.pixels[..72 * LOGICAL_W],
+            &canvas_shaken.pixels[..72 * LOGICAL_W]
+        );
+        // Rink top-left corner shifts right so original outer rail pixel is now background
+        let rink_row = 106;
+        assert_ne!(
+            canvas_still.pixels[rink_row * LOGICAL_W + 60],
+            canvas_shaken.pixels[rink_row * LOGICAL_W + 60]
+        );
     }
 }

@@ -528,6 +528,9 @@ impl TvBackend for DrmBackend {
         let pitch_u32 = (buf.pitch as usize) / 4;
         let cal = calibration.clamped();
         let (ml, mt, inner_w, inner_h) = compute_calibrated_viewport(dst_w, dst_h, cal);
+        if inner_w == 0 || inner_h == 0 || src_w == 0 || src_h == 0 {
+            return Ok(());
+        }
 
         // Precompute horizontal source pixel LUT so inner loop avoids integer division.
         self.x_lut.clear();

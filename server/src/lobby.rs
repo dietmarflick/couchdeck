@@ -350,6 +350,7 @@ impl LobbyState {
         if self.players.is_empty() {
             self.phase = LobbyPhase::AwaitingHost;
             self.invite_qr_visible = false;
+            self.calibrating = false;
         } else {
             self.phase = LobbyPhase::Lobby;
             self.invite_qr_visible = true;

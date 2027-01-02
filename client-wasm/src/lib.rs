@@ -43,7 +43,7 @@ struct ControllerState {
     // Per-player Air Hockey control preferences (persisted in localStorage)
     ah_mode: AirHockeyControlMode,
     ah_sensitivity: f32,
-    ah_last_score: (u8, u8),
+    ah_last_score: Option<(u8, u8)>,
     // Air Hockey touch state (coalesced & flushed on rAF)
     active_pointer_id: Option<i32>,
     touch_x: f32,
@@ -149,7 +149,7 @@ pub fn start() -> Result<(), JsValue> {
         ah_settings_open: false,
         ah_mode,
         ah_sensitivity,
-        ah_last_score: (0, 0),
+        ah_last_score: None,
         active_pointer_id: None,
         touch_x: 0.5,
         touch_y: 0.5,
@@ -255,6 +255,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                     st.touch_x = hx;
                     st.touch_y = hy;
                 }
+                st.ah_last_score = None;
                 st.layout = layout;
                 st.error_banner = None;
                 if let Ok(win) = window() {
@@ -291,6 +292,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                     st.touch_x = hx;
                     st.touch_y = hy;
                 }
+                st.ah_last_score = None;
                 st.layout = layout;
                 st.hud_hint = hud_hint;
                 st.hud = None;
@@ -299,7 +301,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.info_banner = None;
                 st.abort_modal_open = false;
                 st.ah_settings_open = false;
-                st.ah_last_score = (0, 0);
+                st.ah_last_score = Some((0, 0));
                 st.active_pointer_id = None;
                 st.touching = false;
                 st.dirty_touch = false;
@@ -318,12 +320,12 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
             ServerMessage::GameHudUpdate(hud) => {
                 if let GameHudSnapshot::AirHockey(ref ah) = hud {
                     let new_score = (ah.score_left, ah.score_right);
-                    if new_score != st.ah_last_score
-                        && (new_score.0 > st.ah_last_score.0 || new_score.1 > st.ah_last_score.1)
-                    {
-                        trigger_goal_vibrate();
+                    if let Some(prev) = st.ah_last_score {
+                        if new_score.0 > prev.0 || new_score.1 > prev.1 {
+                            trigger_goal_vibrate();
+                        }
                     }
-                    st.ah_last_score = new_score;
+                    st.ah_last_score = Some(new_score);
                 }
                 st.hud = Some(hud);
                 needs_full_render = false;
@@ -339,6 +341,7 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.steer_pointer_id = None;
                 st.racer_throttle = 0.0;
                 st.racer_steer = 0.0;
+                needs_full_render = false;
             }
             ServerMessage::MatchEnded(outcome) => {
                 st.outcome = Some(outcome);
@@ -374,16 +377,18 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
         return;
     };
 
-    let (needs_name, phase, layout, error_banner, info_banner) = {
+    let (needs_name, phase, calibrating, layout, error_banner, info_banner) = {
         let st = state.borrow();
         let phase = st
             .lobby
             .as_ref()
             .map(|l| l.phase)
             .unwrap_or(LobbyPhase::AwaitingHost);
+        let calibrating = st.lobby.as_ref().map(|l| l.calibrating).unwrap_or(false);
         (
             st.needs_name,
             phase,
+            calibrating,
             st.layout.clone(),
             st.error_banner.clone(),
             st.info_banner.clone(),
@@ -401,7 +406,7 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
     }
 
     if let Some(info) = info_banner {
-        if phase != LobbyPhase::Playing {
+        if phase != LobbyPhase::Playing && !calibrating {
             if let Ok(banner) = doc.create_element("div") {
                 banner.set_class_name("info-banner");
                 banner.set_text_content(Some(&info));
@@ -902,6 +907,9 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
     {
         let state = Rc::clone(state);
         let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            {
+                state.borrow_mut().info_banner = None;
+            }
             state
                 .borrow()
                 .send(&ClientMessage::SetCalibrationMode { active: true });
@@ -1607,7 +1615,7 @@ fn render_air_hockey_pad(
     let _ = root.append_child(&wrap);
 
     attach_air_hockey_pointer_handlers(&canvas, state);
-    ensure_air_hockey_raf_loop(state, side);
+    ensure_air_hockey_raf_loop(state);
     update_live_hud(state);
 }
 
@@ -1636,7 +1644,7 @@ fn attach_air_hockey_pointer_handlers(
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
             ev.prevent_default();
             let mut st = state.borrow_mut();
-            if st.abort_modal_open || st.ah_settings_open {
+            if st.abort_modal_open || st.ah_settings_open || st.active_pointer_id.is_some() {
                 return;
             }
             let _ = c.set_pointer_capture(ev.pointer_id());
@@ -1728,6 +1736,18 @@ fn attach_air_hockey_pointer_handlers(
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
             let mut st = state.borrow_mut();
             if st.active_pointer_id == Some(ev.pointer_id()) {
+                // Flush any pending pointermove before clearing `touching`, so quick flicks
+                // and Relative-mode clutches never lose their final delta on the server.
+                if st.dirty_touch {
+                    st.input_seq = st.input_seq.wrapping_add(1);
+                    let input = AirHockeyInput {
+                        seq: st.input_seq,
+                        x: st.touch_x,
+                        y: st.touch_y,
+                        touching: true,
+                    };
+                    st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
+                }
                 st.active_pointer_id = None;
                 st.touching = false;
                 st.dirty_touch = true;
@@ -1738,7 +1758,7 @@ fn attach_air_hockey_pointer_handlers(
     }
 }
 
-fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) {
+fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>) {
     if state.borrow().raf_running {
         return;
     }
@@ -1752,34 +1772,32 @@ fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) 
     *g.borrow_mut() = Some(Closure::new(move || {
         let still_playing = {
             let mut st = state_loop.borrow_mut();
-            let is_pad = matches!(st.layout, TouchLayoutSpec::AirHockeyPad { .. });
-            if !is_pad {
+            let TouchLayoutSpec::AirHockeyPad { side } = st.layout else {
                 st.raf_running = false;
-                false
-            } else {
-                if st.dirty_touch && st.ws.buffered_amount() == 0 {
-                    st.input_seq = st.input_seq.wrapping_add(1);
-                    let input = AirHockeyInput {
-                        seq: st.input_seq,
-                        x: st.touch_x,
-                        y: st.touch_y,
-                        touching: st.touching,
-                    };
-                    st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
-                    st.dirty_touch = false;
-                }
-                draw_touch_pad(
-                    st.touch_x,
-                    st.touch_y,
-                    st.touching,
-                    side,
-                    st.ah_mode,
-                    st.ah_sensitivity,
-                    st.ah_finger_x,
-                    st.ah_finger_y,
-                );
-                true
+                return;
+            };
+            if st.dirty_touch && st.ws.buffered_amount() == 0 {
+                st.input_seq = st.input_seq.wrapping_add(1);
+                let input = AirHockeyInput {
+                    seq: st.input_seq,
+                    x: st.touch_x,
+                    y: st.touch_y,
+                    touching: st.touching,
+                };
+                st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
+                st.dirty_touch = false;
             }
+            draw_touch_pad(
+                st.touch_x,
+                st.touch_y,
+                st.touching,
+                side,
+                st.ah_mode,
+                st.ah_sensitivity,
+                st.ah_finger_x,
+                st.ah_finger_y,
+            );
+            true
         };
 
         if still_playing {
@@ -2001,7 +2019,7 @@ fn render_racer_pad(
     let _ = root.append_child(&wrap);
 
     attach_racer_pointer_handlers(&canvas, state);
-    ensure_racer_raf_loop(state, car_color);
+    ensure_racer_raf_loop(state);
     update_live_hud(state);
 }
 
@@ -2041,15 +2059,14 @@ fn attach_racer_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<
         let c = canvas.clone();
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
             ev.prevent_default();
-            let _ = c.set_pointer_capture(ev.pointer_id());
-            let rect = c.get_bounding_client_rect();
-            let rel_x = ev.client_x() as f64 - rect.left();
-            let is_left = rel_x < rect.width() * RACER_SPLIT_RATIO;
-
             let mut st = state.borrow_mut();
             if st.abort_modal_open {
                 return;
             }
+            let _ = c.set_pointer_capture(ev.pointer_id());
+            let rect = c.get_bounding_client_rect();
+            let rel_x = ev.client_x() as f64 - rect.left();
+            let is_left = rel_x < rect.width() * RACER_SPLIT_RATIO;
             if is_left {
                 if st.throttle_pointer_id.is_none() {
                     st.throttle_pointer_id = Some(ev.pointer_id());
@@ -2111,7 +2128,7 @@ fn attach_racer_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<
     }
 }
 
-fn ensure_racer_raf_loop(state: &Rc<RefCell<ControllerState>>, car_color: CarColor) {
+fn ensure_racer_raf_loop(state: &Rc<RefCell<ControllerState>>) {
     if state.borrow().raf_running {
         return;
     }
@@ -2125,23 +2142,21 @@ fn ensure_racer_raf_loop(state: &Rc<RefCell<ControllerState>>, car_color: CarCol
     *g.borrow_mut() = Some(Closure::new(move || {
         let still_playing = {
             let mut st = state_loop.borrow_mut();
-            let is_racer = matches!(st.layout, TouchLayoutSpec::TopDownRacerPad { .. });
-            if !is_racer {
+            let TouchLayoutSpec::TopDownRacerPad { car_color, .. } = st.layout else {
                 st.raf_running = false;
-                false
-            } else {
-                if st.dirty_racer {
-                    st.flush_racer_input();
-                }
-                draw_racer_pad(
-                    st.racer_throttle,
-                    st.racer_steer,
-                    st.throttle_pointer_id.is_some(),
-                    st.steer_pointer_id.is_some(),
-                    car_color,
-                );
-                true
+                return;
+            };
+            if st.dirty_racer {
+                st.flush_racer_input();
             }
+            draw_racer_pad(
+                st.racer_throttle,
+                st.racer_steer,
+                st.throttle_pointer_id.is_some(),
+                st.steer_pointer_id.is_some(),
+                car_color,
+            );
+            true
         };
 
         if still_playing {

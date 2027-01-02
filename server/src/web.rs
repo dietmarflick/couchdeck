@@ -469,13 +469,61 @@ mod tests {
         assert_eq!(started.status(), StatusCode::OK);
         assert!(state.engine.is_running());
 
+        // Start a 1P Top-Down Racer match and abort it via authenticated admin endpoint
+        let (_host_url, join_url) = state.runtime.tokens_and_urls().await;
+        let join_token = join_url.split("token=").nth(1).unwrap().to_string();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pid = state
+            .runtime
+            .handle_hello(protocol::PROTOCOL_VERSION, &join_token, None, tx)
+            .await
+            .unwrap();
+        state
+            .runtime
+            .handle_message(
+                pid,
+                ClientMessage::SetName {
+                    name: "Solo".into(),
+                },
+            )
+            .await;
+        state
+            .runtime
+            .handle_message(
+                pid,
+                ClientMessage::SelectGame {
+                    game_id: protocol::GameId::TopDownRacer,
+                },
+            )
+            .await;
+        state
+            .runtime
+            .handle_message(pid, ClientMessage::StartGame)
+            .await;
+        assert_eq!(
+            state.runtime.current_tv_snapshot().lobby.phase,
+            protocol::LobbyPhase::Playing
+        );
+
+        // Unauthenticated abort -> 401 (match stays running)
+        let unauth_abort = serve_admin_abort(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(unauth_abort.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            state.runtime.current_tv_snapshot().lobby.phase,
+            protocol::LobbyPhase::Playing
+        );
+
+        // Authenticated abort -> 200 & returns match to Lobby
+        let auth_abort = serve_admin_abort(State(state.clone()), authed_headers.clone()).await;
+        assert_eq!(auth_abort.status(), StatusCode::OK);
+        assert_eq!(
+            state.runtime.current_tv_snapshot().lobby.phase,
+            protocol::LobbyPhase::Lobby
+        );
+
         // Stop engine -> 200 & standby
         let stopped = serve_admin_stop(State(state.clone()), authed_headers.clone()).await;
         assert_eq!(stopped.status(), StatusCode::OK);
         assert!(!state.engine.is_running());
-
-        // Unauthenticated abort -> 401
-        let unauth_abort = serve_admin_abort(State(state.clone()), HeaderMap::new()).await;
-        assert_eq!(unauth_abort.status(), StatusCode::UNAUTHORIZED);
     }
 }
