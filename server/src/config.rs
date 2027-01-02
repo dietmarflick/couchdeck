@@ -58,9 +58,8 @@ impl ServerConfig {
             return dir.clone();
         }
         if let Ok(sd) = std::env::var("STATE_DIRECTORY") {
-            let trimmed = sd.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+            if let Some(first) = sd.split(':').map(str::trim).find(|s| !s.is_empty()) {
+                return PathBuf::from(first);
             }
         }
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
