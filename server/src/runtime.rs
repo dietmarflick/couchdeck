@@ -1,4 +1,5 @@
 use crate::audio::AudioHandle;
+use crate::config::{load_display_calibration, save_display_calibration};
 use crate::games::{AudioCommand, GameRegistry, Minigame};
 use crate::lobby::LobbyState;
 use crate::tv::{TvSceneBuffer, TvWakeup};
@@ -7,6 +8,7 @@ use protocol::{
     ServerMessage, TouchLayoutSpec, TvViewSnapshot, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
@@ -36,6 +38,7 @@ pub struct AppRuntime {
     engine_running: Arc<AtomicBool>,
     sim_wake: Arc<Notify>,
     stop_requester: Arc<StdMutex<Option<StopCallback>>>,
+    state_dir: Option<PathBuf>,
 }
 
 impl AppRuntime {
@@ -43,7 +46,19 @@ impl AppRuntime {
         base_url: String,
         audio: AudioHandle,
     ) -> (Self, Arc<RwLock<TvSceneBuffer>>, Arc<TvWakeup>) {
-        let lobby = LobbyState::new();
+        Self::with_state_dir(base_url, audio, None)
+    }
+
+    pub fn with_state_dir(
+        base_url: String,
+        audio: AudioHandle,
+        state_dir: Option<PathBuf>,
+    ) -> (Self, Arc<RwLock<TvSceneBuffer>>, Arc<TvWakeup>) {
+        let initial_cal = state_dir
+            .as_deref()
+            .map(load_display_calibration)
+            .unwrap_or_default();
+        let lobby = LobbyState::with_calibration(initial_cal);
         let initial_tv = TvViewSnapshot {
             engine_running: false,
             lobby: lobby.snapshot(),
@@ -51,6 +66,8 @@ impl AppRuntime {
             qr_caption: None,
             game: None,
             outcome: None,
+            calibration: lobby.calibration,
+            calibrating: false,
         };
         let tv_scene = Arc::new(RwLock::new(TvSceneBuffer {
             prev_game: None,
@@ -77,6 +94,7 @@ impl AppRuntime {
             engine_running: Arc::new(AtomicBool::new(false)),
             sim_wake: Arc::new(Notify::new()),
             stop_requester: Arc::new(StdMutex::new(None)),
+            state_dir,
         };
         (runtime, tv_scene, tv_wakeup)
     }
@@ -95,10 +113,11 @@ impl AppRuntime {
         self.audio.clone()
     }
 
-    /// Resets the lobby with fresh QR tokens and marks the engine active.
+    /// Resets the lobby with fresh QR tokens and marks the engine active (preserving calibration).
     pub async fn reset_for_start(&self) {
         let mut core = self.core.lock().await;
-        core.lobby = LobbyState::new();
+        let saved_cal = core.lobby.calibration;
+        core.lobby = LobbyState::with_calibration(saved_cal);
         core.active_game = None;
         core.last_outcome = None;
         core.clients.clear();
@@ -108,11 +127,12 @@ impl AppRuntime {
     }
 
     /// Transitions into 0% CPU standby, disconnecting active controllers and
-    /// notifying `/tv` browsers that the display is off.
+    /// notifying `/tv` browsers that the display is off (preserving calibration).
     pub async fn enter_standby(&self) {
         self.engine_running.store(false, Ordering::Relaxed);
         self.sim_wake.notify_waiters();
         let mut core = self.core.lock().await;
+        let saved_cal = core.lobby.calibration;
         core.active_game = None;
         core.last_outcome = None;
         self.audio.send(AudioCommand::SilenceContinuous);
@@ -122,8 +142,30 @@ impl AppRuntime {
             });
         }
         core.clients.clear();
-        core.lobby = LobbyState::new();
+        core.lobby = LobbyState::with_calibration(saved_cal);
         self.publish_tv_locked(&core, None);
+    }
+
+    /// Aborts any currently running match from the Admin control panel.
+    pub async fn admin_abort_game(&self) -> bool {
+        if !self.is_engine_running() {
+            return false;
+        }
+        let mut core = self.core.lock().await;
+        if !core.lobby.admin_abort_game() {
+            return false;
+        }
+        core.active_game = None;
+        core.last_outcome = None;
+        self.audio.send(AudioCommand::SilenceContinuous);
+        for tx in core.clients.values() {
+            let _ = tx.send(ServerMessage::GameAborted {
+                by_name: "Admin".into(),
+            });
+        }
+        self.broadcast_lobby_locked(&core);
+        self.publish_tv_locked(&core, None);
+        true
     }
 
     pub async fn tokens_and_urls(&self) -> (String, String) {
@@ -287,6 +329,21 @@ impl AppRuntime {
                     }
                     Err(e) => Self::send_error(&core, player_id, e),
                 },
+                ClientMessage::AbortGame => match core.lobby.abort_game(player_id) {
+                    Ok(by_name) => {
+                        core.active_game = None;
+                        core.last_outcome = None;
+                        self.audio.send(AudioCommand::SilenceContinuous);
+                        for tx in core.clients.values() {
+                            let _ = tx.send(ServerMessage::GameAborted {
+                                by_name: by_name.clone(),
+                            });
+                        }
+                        self.broadcast_lobby_locked(&core);
+                        self.publish_tv_locked(&core, None);
+                    }
+                    Err(e) => Self::send_error(&core, player_id, e),
+                },
                 ClientMessage::ReturnToLobby => match core.lobby.return_to_lobby(player_id) {
                     Ok(()) => {
                         core.active_game = None;
@@ -297,14 +354,37 @@ impl AppRuntime {
                     }
                     Err(e) => Self::send_error(&core, player_id, e),
                 },
+                ClientMessage::SetCalibrationMode { active } => {
+                    match core.lobby.set_calibration_mode(player_id, active) {
+                        Ok(()) => {
+                            self.broadcast_lobby_locked(&core);
+                            self.publish_tv_locked(&core, None);
+                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
+                    }
+                }
+                ClientMessage::SetDisplayCalibration(cal) => {
+                    match core.lobby.set_calibration(player_id, cal) {
+                        Ok(clamped) => {
+                            if let Some(dir) = &self.state_dir {
+                                if let Err(err) = save_display_calibration(dir, clamped) {
+                                    tracing::warn!("Could not persist TV calibration: {}", err);
+                                }
+                            }
+                            self.broadcast_lobby_locked(&core);
+                            self.publish_tv_locked(&core, None);
+                        }
+                        Err(e) => Self::send_error(&core, player_id, e),
+                    }
+                }
                 ClientMessage::StopEngine => {
-                    if core.lobby.host_id() == Some(player_id) {
+                    if core.lobby.is_connected_player(player_id) {
                         trigger_stop = true;
                     } else {
                         Self::send_error(
                             &core,
                             player_id,
-                            "Only the Host can turn off the display.".into(),
+                            "Only connected players can turn off the display.".into(),
                         );
                     }
                 }
@@ -470,6 +550,10 @@ impl AppRuntime {
             } else {
                 None
             },
+            calibration: core.lobby.calibration,
+            calibrating: running
+                && core.lobby.calibrating
+                && core.lobby.phase != LobbyPhase::Playing,
         };
         {
             let mut guard = self.tv_scene.write().unwrap();
@@ -500,5 +584,118 @@ impl AppRuntime {
     pub async fn inject_input_for_test(&self, player_id: PlayerId, input: GameInput) {
         self.handle_message(player_id, ClientMessage::GameInput(input))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{DisplayCalibration, GameId};
+
+    #[tokio::test]
+    async fn any_player_can_abort_all_games_and_calibration_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "couchdeck_rt_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let audio = AudioHandle::detached();
+        let (runtime, _tv_scene, _tv_wakeup) =
+            AppRuntime::with_state_dir("http://127.0.0.1:8811".into(), audio, Some(dir.clone()));
+
+        runtime.reset_for_start().await;
+        let (_host_url, join_url) = runtime.tokens_and_urls().await;
+        let join_token = join_url.split("token=").nth(1).unwrap().to_string();
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let p1 = runtime
+            .handle_hello(PROTOCOL_VERSION, &join_token, None, tx1)
+            .await
+            .unwrap();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let p2 = runtime
+            .handle_hello(PROTOCOL_VERSION, &join_token, None, tx2)
+            .await
+            .unwrap();
+
+        runtime
+            .handle_message(
+                p1,
+                ClientMessage::SetName {
+                    name: "Alice".into(),
+                },
+            )
+            .await;
+        runtime
+            .handle_message(p2, ClientMessage::SetName { name: "Bob".into() })
+            .await;
+
+        // Player 2 calibrates screen -> persists on disk and survives standby/restart
+        let cal = DisplayCalibration {
+            left_tenths: 35,
+            right_tenths: 35,
+            top_tenths: 25,
+            bottom_tenths: 25,
+        };
+        runtime
+            .handle_message(p2, ClientMessage::SetCalibrationMode { active: true })
+            .await;
+        assert!(runtime.current_tv_snapshot().calibrating);
+        runtime
+            .handle_message(p2, ClientMessage::SetDisplayCalibration(cal))
+            .await;
+        assert_eq!(runtime.current_tv_snapshot().calibration, cal);
+        runtime
+            .handle_message(p2, ClientMessage::SetCalibrationMode { active: false })
+            .await;
+        assert!(!runtime.current_tv_snapshot().calibrating);
+
+        // Start & abort ALL THREE games (with alternating players starting/aborting)
+        for game_id in [GameId::AirHockey, GameId::TopDownRacer, GameId::Battleship] {
+            runtime
+                .handle_message(p2, ClientMessage::SelectGame { game_id })
+                .await;
+            runtime.handle_message(p2, ClientMessage::StartGame).await;
+            assert_eq!(
+                runtime.current_tv_snapshot().lobby.phase,
+                LobbyPhase::Playing
+            );
+            assert!(runtime.current_tv_snapshot().game.is_some());
+
+            // Drain messages before abort
+            while rx1.try_recv().is_ok() {}
+            while rx2.try_recv().is_ok() {}
+
+            // Player 1 aborts the match
+            runtime.handle_message(p1, ClientMessage::AbortGame).await;
+            assert_eq!(runtime.current_tv_snapshot().lobby.phase, LobbyPhase::Lobby);
+            assert!(runtime.current_tv_snapshot().game.is_none());
+
+            let mut p2_saw_abort = false;
+            while let Ok(msg) = rx2.try_recv() {
+                if matches!(msg, ServerMessage::GameAborted { ref by_name } if by_name == "Alice") {
+                    p2_saw_abort = true;
+                }
+            }
+            assert!(
+                p2_saw_abort,
+                "expected GameAborted broadcast for {:?}",
+                game_id
+            );
+        }
+
+        // Calibration persists across standby -> restart and fresh AppRuntime reload
+        runtime.enter_standby().await;
+        runtime.reset_for_start().await;
+        assert_eq!(runtime.current_tv_snapshot().calibration, cal);
+
+        let (reloaded, _, _) = AppRuntime::with_state_dir(
+            "http://127.0.0.1:8811".into(),
+            AudioHandle::detached(),
+            Some(dir.clone()),
+        );
+        assert_eq!(reloaded.current_tv_snapshot().calibration, cal);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

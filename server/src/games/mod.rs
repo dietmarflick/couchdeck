@@ -4,7 +4,8 @@ pub mod top_down_racer;
 
 use protocol::{
     CarColor, GameHudSnapshot, GameId, GameInput, GameOptionSpec, GameOptionValue,
-    GameRenderSnapshot, MatchOutcome, MinigameMetadata, PlayerId, Side, TouchLayoutSpec,
+    GameRenderSnapshot, MatchOutcome, MinigameMetadata, ObstacleShape, PlayerId, Side,
+    TouchLayoutSpec,
 };
 use std::collections::BTreeMap;
 
@@ -16,14 +17,28 @@ pub enum AudioCommand {
     PuckMalletImpact { intensity: f32, pan: f32 },
     /// Velocity-scaled puck-to-rail clack.
     PuckRailImpact { intensity: f32, pan: f32 },
-    /// Velocity-scaled puck-to-moving-obstacle metallic deflection.
-    PuckObstacleImpact { intensity: f32, pan: f32 },
-    /// Goal horn / chime cue.
+    /// Velocity-scaled hollow steel goal-post clang ("off the iron!").
+    PuckPostImpact { intensity: f32, pan: f32 },
+    /// Velocity-scaled shape-specific puck-to-moving-obstacle deflection.
+    PuckObstacleImpact {
+        intensity: f32,
+        pan: f32,
+        shape: ObstacleShape,
+    },
+    /// Goal horn / crowd swell / fanfare cue.
     GoalScored { side: Side },
+    /// Faceoff puck-drop clink when match starts or resumes after goal pause.
+    PuckDrop,
+    /// Final-10-seconds Air Hockey countdown pip (`urgent == true` for 3, 2, 1).
+    CountdownTick { urgent: bool },
+    /// Authentic hockey arena end-of-period buzzer.
+    AirHockeyBuzzer,
     /// Match completion chime.
     MatchEnded,
     /// Continuous speed update driving lightsaber-like mallet filter sweeps.
     MalletMotion { left_speed: f32, right_speed: f32 },
+    /// Continuous spatial stereo air-table puck glide swoosh.
+    PuckGlide { speed: f32, pan: f32 },
     /// Racing countdown tone (`final_go == true` plays the higher GO tone).
     CountdownBeep { final_go: bool },
     /// Car-to-car arcade bump thud.

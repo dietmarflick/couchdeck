@@ -222,7 +222,21 @@ html, body {
   margin-bottom: 8px;
   font-size: 0.9rem;
   width: 100%;
-  max-width: 440px;
+  max-width: 460px;
+}
+
+.info-banner {
+  background: #172554;
+  border: 1px solid #38bdf8;
+  color: #bae6fd;
+  padding: 10px 14px;
+  border-radius: 10px;
+  margin-bottom: 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  width: 100%;
+  max-width: 460px;
+  text-align: center;
 }
 
 .hint {
@@ -250,12 +264,60 @@ html, body {
 }
 
 .pad-hud {
-  padding: 10px 16px;
+  padding: 8px 12px;
   text-align: center;
   font-weight: 700;
-  font-size: 0.95rem;
+  font-size: 0.92rem;
   background: #111930;
   border-bottom: 1px solid #1e293b;
+}
+
+.pad-hud-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 46px;
+}
+
+.hud-center {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.hud-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #e2e8f0;
+  font-size: 1rem;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  padding: 0;
+}
+
+.hud-btn-abort {
+  border-color: #7f1d1d;
+  background: #450a0a;
+  color: #fca5a5;
+}
+
+.hud-spacer {
+  width: 34px;
+  flex-shrink: 0;
 }
 
 .touch-pad {
@@ -269,10 +331,84 @@ html, body {
 .racer-hud {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 7px 14px;
-  font-size: 0.88rem;
+  padding: 6px 12px;
+  font-size: 0.86rem;
+}
+
+/* Modal & In-Game Settings Overlay */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(2, 6, 23, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.modal-hidden {
+  display: none !important;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 380px;
+  background: #131c31;
+  border: 1px solid #334155;
+  border-radius: 16px;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 22px 48px rgba(0, 0, 0, 0.65);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: #f8fafc;
+  text-align: center;
+}
+
+.modal-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.ctrl-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: #0b1224;
+  border: 1px solid #1e293b;
+  padding: 11px 12px;
+  border-radius: 10px;
+}
+
+.mode-pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.cal-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bs-hud-inner {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 /* Host Game Picker */

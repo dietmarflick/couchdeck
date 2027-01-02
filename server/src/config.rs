@@ -1,5 +1,7 @@
 use clap::Parser;
+use protocol::DisplayCalibration;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, Parser)]
@@ -44,6 +46,64 @@ pub struct ServerConfig {
     /// Salted SHA-256 master password hash (`sha256:<salt>:<hex>`) for the browser Admin control portal.
     #[arg(long, env = "COUCHDECK_ADMIN_PASSWORD_HASH")]
     pub admin_password_hash: Option<String>,
+
+    /// Directory for persistent runtime state such as TV screen calibration (defaults to STATE_DIRECTORY or ~/.config/couchdeck).
+    #[arg(long, env = "COUCHDECK_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+}
+
+impl ServerConfig {
+    pub fn resolve_state_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.state_dir {
+            return dir.clone();
+        }
+        if let Ok(sd) = std::env::var("STATE_DIRECTORY") {
+            let trimmed = sd.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("couchdeck");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".config").join("couchdeck");
+            }
+        }
+        PathBuf::from(".couchdeck")
+    }
+}
+
+pub fn load_display_calibration(state_dir: &Path) -> DisplayCalibration {
+    let path = state_dir.join("display_calibration.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return DisplayCalibration::default();
+    };
+    match serde_json::from_str::<DisplayCalibration>(&text) {
+        Ok(cal) => cal.clamped(),
+        Err(err) => {
+            tracing::warn!("Failed to parse {}: {}", path.display(), err);
+            DisplayCalibration::default()
+        }
+    }
+}
+
+pub fn save_display_calibration(state_dir: &Path, cal: DisplayCalibration) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("failed to create state dir {}: {}", state_dir.display(), e))?;
+    let path = state_dir.join("display_calibration.json");
+    let tmp = state_dir.join("display_calibration.json.tmp");
+    let json = serde_json::to_string_pretty(&cal.clamped())
+        .map_err(|e| format!("failed to serialize calibration: {}", e))?;
+    std::fs::write(&tmp, json).map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("failed to persist {}: {}", path.display(), e))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -487,5 +547,27 @@ Drahtlos-LAN-Adapter WLAN:\r\n\
             false,
             "Linux version 6.6.20+rpt-rpi-v8 (debian-kernel@lists.debian.org)"
         ));
+    }
+
+    #[test]
+    fn display_calibration_roundtrips_to_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "couchdeck_cal_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        assert_eq!(
+            load_display_calibration(&dir),
+            DisplayCalibration::default()
+        );
+        let saved = DisplayCalibration {
+            left_tenths: 35,
+            right_tenths: 25,
+            top_tenths: 40,
+            bottom_tenths: 15,
+        };
+        save_display_calibration(&dir, saved).expect("save should succeed");
+        assert_eq!(load_display_calibration(&dir), saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

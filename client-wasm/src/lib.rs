@@ -1,10 +1,13 @@
 use js_sys::{ArrayBuffer, Function, Reflect, Uint8Array};
 use protocol::tracks::{build_track, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W};
 use protocol::{
-    decode, encode, AirHockeyInput, BattleshipHudState, BattleshipInput, BattleshipPhase, CarColor,
-    ClientMessage, GameHudSnapshot, GameId, GameInput, GameOptionKind, GameOptionValue, LobbyPhase,
-    LobbySnapshot, MatchOutcome, PlacedShip, PlayerId, PlayerRole, PublicCell, RacePhase,
-    ServerMessage, ShipOrientation, Side, TopDownRacerInput, TouchLayoutSpec, PROTOCOL_VERSION,
+    air_hockey_home_norm, apply_air_hockey_relative, decode, encode, map_air_hockey_absolute,
+    AirHockeyControlMode, AirHockeyInput, BattleshipHudState, BattleshipInput, BattleshipPhase,
+    CarColor, ClientMessage, DisplayCalibration, GameHudSnapshot, GameId, GameInput,
+    GameOptionKind, GameOptionValue, LobbyPhase, LobbySnapshot, MatchOutcome, PlacedShip, PlayerId,
+    PlayerRole, PublicCell, RacePhase, ServerMessage, ShipOrientation, Side, TopDownRacerInput,
+    TouchLayoutSpec, AIR_HOCKEY_DEFAULT_SENSITIVITY, AIR_HOCKEY_MAX_SENSITIVITY,
+    AIR_HOCKEY_MIN_SENSITIVITY, PROTOCOL_VERSION,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,11 +36,22 @@ struct ControllerState {
     hud_hint: String,
     outcome: Option<MatchOutcome>,
     error_banner: Option<String>,
+    info_banner: Option<String>,
     confirm_stop_engine: bool,
+    abort_modal_open: bool,
+    ah_settings_open: bool,
+    // Per-player Air Hockey control preferences (persisted in localStorage)
+    ah_mode: AirHockeyControlMode,
+    ah_sensitivity: f32,
+    ah_last_score: (u8, u8),
     // Air Hockey touch state (coalesced & flushed on rAF)
     active_pointer_id: Option<i32>,
     touch_x: f32,
     touch_y: f32,
+    ah_last_client_x: f64,
+    ah_last_client_y: f64,
+    ah_finger_x: f32,
+    ah_finger_y: f32,
     touching: bool,
     dirty_touch: bool,
     // Top-Down Racer independent multi-touch state
@@ -67,8 +81,19 @@ impl ControllerState {
         }
     }
 
-    fn is_host(&self) -> bool {
-        self.role == Some(PlayerRole::Host)
+    fn reset_active_inputs(&mut self) {
+        self.touching = false;
+        self.active_pointer_id = None;
+        self.dirty_touch = false;
+        self.throttle_pointer_id = None;
+        self.steer_pointer_id = None;
+        if self.racer_throttle != 0.0 || self.racer_steer != 0.0 {
+            self.racer_throttle = 0.0;
+            self.racer_steer = 0.0;
+            self.dirty_racer = true;
+            self.flush_racer_input();
+        }
+        self.dirty_racer = false;
     }
 
     fn flush_racer_input(&mut self) {
@@ -105,6 +130,8 @@ pub fn start() -> Result<(), JsValue> {
     let ws = WebSocket::new(&ws_url)?;
     ws.set_binary_type(BinaryType::Arraybuffer);
 
+    let (ah_mode, ah_sensitivity) = load_air_hockey_prefs(&win);
+
     let state = Rc::new(RefCell::new(ControllerState {
         ws: ws.clone(),
         player_id: None,
@@ -116,10 +143,20 @@ pub fn start() -> Result<(), JsValue> {
         hud_hint: String::new(),
         outcome: None,
         error_banner: None,
+        info_banner: None,
         confirm_stop_engine: false,
+        abort_modal_open: false,
+        ah_settings_open: false,
+        ah_mode,
+        ah_sensitivity,
+        ah_last_score: (0, 0),
         active_pointer_id: None,
         touch_x: 0.5,
         touch_y: 0.5,
+        ah_last_client_x: 0.0,
+        ah_last_client_y: 0.0,
+        ah_finger_x: 0.5,
+        ah_finger_y: 0.5,
         touching: false,
         dirty_touch: false,
         throttle_pointer_id: None,
@@ -213,6 +250,11 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.player_id = Some(player_id);
                 st.role = Some(role);
                 st.needs_name = needs_name;
+                if let TouchLayoutSpec::AirHockeyPad { side } = layout {
+                    let (hx, hy) = air_hockey_home_norm(side);
+                    st.touch_x = hx;
+                    st.touch_y = hy;
+                }
                 st.layout = layout;
                 st.error_banner = None;
                 if let Ok(win) = window() {
@@ -223,6 +265,14 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 if lobby.phase != LobbyPhase::Playing {
                     st.layout = TouchLayoutSpec::LobbyOnly;
                     st.hud = None;
+                    st.abort_modal_open = false;
+                    st.ah_settings_open = false;
+                    st.touching = false;
+                    st.active_pointer_id = None;
+                    st.throttle_pointer_id = None;
+                    st.steer_pointer_id = None;
+                    st.racer_throttle = 0.0;
+                    st.racer_steer = 0.0;
                 }
                 if let Some(pid) = st.player_id {
                     if let Some(me) = lobby.players.iter().find(|p| p.id == pid) {
@@ -236,11 +286,23 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
             ServerMessage::GameStarted {
                 layout, hud_hint, ..
             } => {
+                if let TouchLayoutSpec::AirHockeyPad { side } = layout {
+                    let (hx, hy) = air_hockey_home_norm(side);
+                    st.touch_x = hx;
+                    st.touch_y = hy;
+                }
                 st.layout = layout;
                 st.hud_hint = hud_hint;
                 st.hud = None;
                 st.outcome = None;
                 st.error_banner = None;
+                st.info_banner = None;
+                st.abort_modal_open = false;
+                st.ah_settings_open = false;
+                st.ah_last_score = (0, 0);
+                st.active_pointer_id = None;
+                st.touching = false;
+                st.dirty_touch = false;
                 st.throttle_pointer_id = None;
                 st.steer_pointer_id = None;
                 st.racer_throttle = 0.0;
@@ -254,11 +316,34 @@ fn handle_server_message(state: &Rc<RefCell<ControllerState>>, msg: ServerMessag
                 st.bs_last_turn_mine = false;
             }
             ServerMessage::GameHudUpdate(hud) => {
+                if let GameHudSnapshot::AirHockey(ref ah) = hud {
+                    let new_score = (ah.score_left, ah.score_right);
+                    if new_score != st.ah_last_score
+                        && (new_score.0 > st.ah_last_score.0 || new_score.1 > st.ah_last_score.1)
+                    {
+                        trigger_goal_vibrate();
+                    }
+                    st.ah_last_score = new_score;
+                }
                 st.hud = Some(hud);
                 needs_full_render = false;
             }
+            ServerMessage::GameAborted { by_name } => {
+                st.info_banner = Some(format!("Match aborted by {}.", by_name));
+                st.outcome = None;
+                st.abort_modal_open = false;
+                st.ah_settings_open = false;
+                st.touching = false;
+                st.active_pointer_id = None;
+                st.throttle_pointer_id = None;
+                st.steer_pointer_id = None;
+                st.racer_throttle = 0.0;
+                st.racer_steer = 0.0;
+            }
             ServerMessage::MatchEnded(outcome) => {
                 st.outcome = Some(outcome);
+                st.abort_modal_open = false;
+                st.ah_settings_open = false;
                 st.touching = false;
                 st.active_pointer_id = None;
                 st.throttle_pointer_id = None;
@@ -289,7 +374,7 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
         return;
     };
 
-    let (needs_name, phase, layout, error_banner) = {
+    let (needs_name, phase, layout, error_banner, info_banner) = {
         let st = state.borrow();
         let phase = st
             .lobby
@@ -301,6 +386,7 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
             phase,
             st.layout.clone(),
             st.error_banner.clone(),
+            st.info_banner.clone(),
         )
     };
 
@@ -311,6 +397,16 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
             banner.set_class_name("error-banner");
             banner.set_text_content(Some(&err));
             let _ = root.append_child(&banner);
+        }
+    }
+
+    if let Some(info) = info_banner {
+        if phase != LobbyPhase::Playing {
+            if let Ok(banner) = doc.create_element("div") {
+                banner.set_class_name("info-banner");
+                banner.set_text_content(Some(&info));
+                let _ = root.append_child(&banner);
+            }
         }
     }
 
@@ -353,22 +449,15 @@ fn render_app(state: &Rc<RefCell<ControllerState>>) {
 }
 
 fn render_name_entry(doc: &Document, root: &Element, state: &Rc<RefCell<ControllerState>>) {
-    let role_label = if state.borrow().is_host() {
-        "You are the HOST"
-    } else {
-        "Joining as Player"
-    };
-
     let card = doc.create_element("section").unwrap();
     card.set_class_name("card");
-    card.set_inner_html(&format!(
+    card.set_inner_html(
         "<h1 class=\"title\">COUCHDECK</h1>\
-         <p class=\"badge\">{}</p>\
+         <p class=\"badge\">Join CouchDeck Lobby</p>\
          <label class=\"label\" for=\"name-input\">Display Name</label>\
          <input id=\"name-input\" class=\"text-input\" maxlength=\"16\" placeholder=\"Enter your name\" autocomplete=\"nickname\" />\
          <button id=\"join-btn\" class=\"btn btn-primary\">Enter Lobby</button>",
-        role_label
-    ));
+    );
     let _ = root.append_child(&card);
 
     if let Some(btn) = doc.get_element_by_id("join-btn") {
@@ -399,30 +488,34 @@ fn render_name_entry(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
 }
 
 fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<ControllerState>>) {
-    let (is_host, my_id, lobby) = {
+    let (my_id, lobby) = {
         let st = state.borrow();
-        (st.is_host(), st.player_id, st.lobby.clone())
+        (st.player_id, st.lobby.clone())
     };
     let Some(lobby) = lobby else {
         render_static_message(doc, "Lobby", "Waiting for lobby state...");
         return;
     };
 
+    if lobby.calibrating {
+        render_calibration_card(doc, root, state, lobby.calibration);
+        return;
+    }
+
     let is_racer = lobby.selected_game == GameId::TopDownRacer;
+    let is_air_hockey = lobby.selected_game == GameId::AirHockey;
     let card = doc.create_element("section").unwrap();
     card.set_class_name("card lobby-card");
 
     // Header
     let header = doc.create_element("div").unwrap();
     header.set_class_name("header-row");
-    header.set_inner_html(&format!(
-        "<h1 class=\"title-sm\">COUCHDECK</h1><span class=\"pill\">{}</span>",
-        if is_host { "HOST" } else { "PLAYER" }
-    ));
+    header
+        .set_inner_html("<h1 class=\"title-sm\">COUCHDECK</h1><span class=\"pill\">CO-HOST</span>");
     let _ = card.append_child(&header);
 
-    // Game selector for Host, or selected game title for guest players
-    if is_host && lobby.available_games.len() > 1 {
+    // Game selector (available to EVERY connected player)
+    if lobby.available_games.len() > 1 {
         let picker = doc.create_element("div").unwrap();
         picker.set_class_name("game-picker");
         for game in &lobby.available_games {
@@ -437,6 +530,9 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
             let state = Rc::clone(state);
             let gid = game.id;
             let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                {
+                    state.borrow_mut().info_banner = None;
+                }
                 state
                     .borrow()
                     .send(&ClientMessage::SelectGame { game_id: gid });
@@ -461,11 +557,8 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
     ul.set_class_name("player-list");
     let mut players_html = String::new();
     for p in &lobby.players {
-        let badge = if p.role == PlayerRole::Host {
-            "HOST"
-        } else {
-            "PLAYER"
-        };
+        let is_me = Some(p.id) == my_id;
+        let badge = if is_me { "YOU" } else { "READY" };
         let swatch = if is_racer {
             format!(
                 "<span class=\"player-swatch\" style=\"background:{};\"></span>",
@@ -483,6 +576,11 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
     }
     ul.set_inner_html(&players_html);
     let _ = card.append_child(&ul);
+
+    // Per-player Air Hockey Mallet Controls (saved in localStorage on this phone)
+    if is_air_hockey {
+        append_air_hockey_control_section(doc, &card, state, false);
+    }
 
     // Unique Car Color Picker (visible to ALL players when Top-Down Racer is selected)
     if is_racer {
@@ -542,298 +640,688 @@ fn render_lobby_view(doc: &Document, root: &Element, state: &Rc<RefCell<Controll
         let _ = card.append_child(&color_sec);
     }
 
-    // Host pre-game configuration panel generated dynamically from MinigameMetadata.options
-    if is_host {
-        if let Some(meta) = lobby
-            .available_games
-            .iter()
-            .find(|g| g.id == lobby.selected_game)
-        {
-            let opts_box = doc.create_element("div").unwrap();
-            opts_box.set_class_name("options-box");
+    // Pre-game configuration panel (accessible to EVERY connected player)
+    if let Some(meta) = lobby
+        .available_games
+        .iter()
+        .find(|g| g.id == lobby.selected_game)
+    {
+        let opts_box = doc.create_element("div").unwrap();
+        opts_box.set_class_name("options-box");
 
-            for spec in &meta.options {
-                let current_val = lobby
-                    .current_options
-                    .get(&spec.key)
-                    .cloned()
-                    .unwrap_or_else(|| spec.default_value());
+        for spec in &meta.options {
+            let current_val = lobby
+                .current_options
+                .get(&spec.key)
+                .cloned()
+                .unwrap_or_else(|| spec.default_value());
 
-                match (&spec.kind, current_val) {
-                    (
-                        GameOptionKind::IntRange {
-                            min,
-                            max,
-                            step,
-                            unit,
-                            ..
-                        },
-                        GameOptionValue::Int(val),
-                    ) => {
-                        let row = doc.create_element("div").unwrap();
-                        row.set_class_name("option-row");
-                        row.set_inner_html(&format!(
-                            "<div class=\"opt-meta\">\
+            match (&spec.kind, current_val) {
+                (
+                    GameOptionKind::IntRange {
+                        min,
+                        max,
+                        step,
+                        unit,
+                        ..
+                    },
+                    GameOptionValue::Int(val),
+                ) => {
+                    let row = doc.create_element("div").unwrap();
+                    row.set_class_name("option-row");
+                    row.set_inner_html(&format!(
+                        "<div class=\"opt-meta\">\
                                <div class=\"opt-label\">{}</div>\
                                <div class=\"opt-desc\">{}</div>\
                              </div>",
-                            escape_html(&spec.label),
-                            escape_html(&spec.description)
-                        ));
+                        escape_html(&spec.label),
+                        escape_html(&spec.description)
+                    ));
 
-                        let ctrl = doc.create_element("div").unwrap();
-                        ctrl.set_class_name("stepper");
+                    let ctrl = doc.create_element("div").unwrap();
+                    ctrl.set_class_name("stepper");
 
-                        let minus: HtmlButtonElement =
-                            doc.create_element("button").unwrap().dyn_into().unwrap();
-                        minus.set_class_name("btn-step");
-                        minus.set_text_content(Some("-"));
-                        minus.set_disabled(val - *step < *min);
-                        {
-                            let state = Rc::clone(state);
-                            let key = spec.key.clone();
-                            let next_v = (val - *step).max(*min);
-                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                                state.borrow().send(&ClientMessage::SetOption {
-                                    key: key.clone(),
-                                    value: GameOptionValue::Int(next_v),
-                                });
-                            });
-                            let _ = minus.add_event_listener_with_callback(
-                                "click",
-                                cb.as_ref().unchecked_ref(),
-                            );
-                            cb.forget();
-                        }
-
-                        let readout = doc.create_element("span").unwrap();
-                        readout.set_class_name("step-val");
-                        readout.set_text_content(Some(&format!("{}{}", val, unit)));
-
-                        let plus: HtmlButtonElement =
-                            doc.create_element("button").unwrap().dyn_into().unwrap();
-                        plus.set_class_name("btn-step");
-                        plus.set_text_content(Some("+"));
-                        plus.set_disabled(val + *step > *max);
-                        {
-                            let state = Rc::clone(state);
-                            let key = spec.key.clone();
-                            let next_v = (val + *step).min(*max);
-                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                                state.borrow().send(&ClientMessage::SetOption {
-                                    key: key.clone(),
-                                    value: GameOptionValue::Int(next_v),
-                                });
-                            });
-                            let _ = plus.add_event_listener_with_callback(
-                                "click",
-                                cb.as_ref().unchecked_ref(),
-                            );
-                            cb.forget();
-                        }
-
-                        let _ = ctrl.append_child(&minus);
-                        let _ = ctrl.append_child(&readout);
-                        let _ = ctrl.append_child(&plus);
-                        let _ = row.append_child(&ctrl);
-                        let _ = opts_box.append_child(&row);
-                    }
-                    (GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(selected)) => {
-                        if spec.key == "track_id" {
-                            // Visual 3x3 Track Selector with live mini-track outlines
-                            let sec = doc.create_element("div").unwrap();
-                            sec.set_class_name("track-section");
-                            let lbl = doc.create_element("div").unwrap();
-                            lbl.set_class_name("opt-label");
-                            lbl.set_text_content(Some("Select Track (9 Circuits)"));
-                            let _ = sec.append_child(&lbl);
-
-                            let grid = doc.create_element("div").unwrap();
-                            grid.set_class_name("track-grid");
-
-                            for (idx, name) in options.iter().enumerate() {
-                                let tile: HtmlButtonElement =
-                                    doc.create_element("button").unwrap().dyn_into().unwrap();
-                                tile.set_class_name(if idx as u8 == selected {
-                                    "track-tile track-tile-active"
-                                } else {
-                                    "track-tile"
-                                });
-
-                                let mini: HtmlCanvasElement =
-                                    doc.create_element("canvas").unwrap().dyn_into().unwrap();
-                                mini.set_class_name("track-canvas");
-                                mini.set_width(116);
-                                mini.set_height(66);
-                                draw_mini_track_canvas(&mini, idx as u8);
-                                let _ = tile.append_child(&mini);
-
-                                let cap = doc.create_element("span").unwrap();
-                                cap.set_class_name("track-tile-name");
-                                cap.set_text_content(Some(name));
-                                let _ = tile.append_child(&cap);
-
-                                let state = Rc::clone(state);
-                                let key = spec.key.clone();
-                                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                                    state.borrow().send(&ClientMessage::SetOption {
-                                        key: key.clone(),
-                                        value: GameOptionValue::Choice(idx as u8),
-                                    });
-                                });
-                                let _ = tile.add_event_listener_with_callback(
-                                    "click",
-                                    cb.as_ref().unchecked_ref(),
-                                );
-                                cb.forget();
-                                let _ = grid.append_child(&tile);
-                            }
-
-                            let _ = sec.append_child(&grid);
-                            let _ = opts_box.append_child(&sec);
-                        } else {
-                            let row = doc.create_element("div").unwrap();
-                            row.set_class_name("option-row option-row-stack");
-                            row.set_inner_html(&format!(
-                                "<div class=\"opt-meta\">\
-                                   <div class=\"opt-label\">{}</div>\
-                                   <div class=\"opt-desc\">{}</div>\
-                                 </div>",
-                                escape_html(&spec.label),
-                                escape_html(&spec.description)
-                            ));
-
-                            let pills = doc.create_element("div").unwrap();
-                            pills.set_class_name("choice-pills");
-                            for (idx, opt_name) in options.iter().enumerate() {
-                                let b: HtmlButtonElement =
-                                    doc.create_element("button").unwrap().dyn_into().unwrap();
-                                b.set_class_name(if idx as u8 == selected {
-                                    "choice-pill choice-pill-active"
-                                } else {
-                                    "choice-pill"
-                                });
-                                b.set_text_content(Some(opt_name));
-                                let state = Rc::clone(state);
-                                let key = spec.key.clone();
-                                let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                                    state.borrow().send(&ClientMessage::SetOption {
-                                        key: key.clone(),
-                                        value: GameOptionValue::Choice(idx as u8),
-                                    });
-                                });
-                                let _ = b.add_event_listener_with_callback(
-                                    "click",
-                                    cb.as_ref().unchecked_ref(),
-                                );
-                                cb.forget();
-                                let _ = pills.append_child(&b);
-                            }
-                            let _ = row.append_child(&pills);
-                            let _ = opts_box.append_child(&row);
-                        }
-                    }
-                    (GameOptionKind::Bool { .. }, GameOptionValue::Bool(val)) => {
-                        let row = doc.create_element("div").unwrap();
-                        row.set_class_name("option-row");
-                        row.set_inner_html(&format!(
-                            "<div class=\"opt-meta\">\
-                               <div class=\"opt-label\">{}</div>\
-                               <div class=\"opt-desc\">{}</div>\
-                             </div>",
-                            escape_html(&spec.label),
-                            escape_html(&spec.description)
-                        ));
-                        let toggle: HtmlButtonElement =
-                            doc.create_element("button").unwrap().dyn_into().unwrap();
-                        toggle.set_class_name(if val {
-                            "btn-toggle btn-toggle-on"
-                        } else {
-                            "btn-toggle"
-                        });
-                        toggle.set_text_content(Some(if val { "ON" } else { "OFF" }));
+                    let minus: HtmlButtonElement =
+                        doc.create_element("button").unwrap().dyn_into().unwrap();
+                    minus.set_class_name("btn-step");
+                    minus.set_text_content(Some("-"));
+                    minus.set_disabled(val - *step < *min);
+                    {
                         let state = Rc::clone(state);
                         let key = spec.key.clone();
+                        let next_v = (val - *step).max(*min);
                         let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
                             state.borrow().send(&ClientMessage::SetOption {
                                 key: key.clone(),
-                                value: GameOptionValue::Bool(!val),
+                                value: GameOptionValue::Int(next_v),
                             });
                         });
-                        let _ = toggle
+                        let _ = minus
                             .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
                         cb.forget();
-                        let _ = row.append_child(&toggle);
+                    }
+
+                    let readout = doc.create_element("span").unwrap();
+                    readout.set_class_name("step-val");
+                    readout.set_text_content(Some(&format!("{}{}", val, unit)));
+
+                    let plus: HtmlButtonElement =
+                        doc.create_element("button").unwrap().dyn_into().unwrap();
+                    plus.set_class_name("btn-step");
+                    plus.set_text_content(Some("+"));
+                    plus.set_disabled(val + *step > *max);
+                    {
+                        let state = Rc::clone(state);
+                        let key = spec.key.clone();
+                        let next_v = (val + *step).min(*max);
+                        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                            state.borrow().send(&ClientMessage::SetOption {
+                                key: key.clone(),
+                                value: GameOptionValue::Int(next_v),
+                            });
+                        });
+                        let _ = plus
+                            .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+                        cb.forget();
+                    }
+
+                    let _ = ctrl.append_child(&minus);
+                    let _ = ctrl.append_child(&readout);
+                    let _ = ctrl.append_child(&plus);
+                    let _ = row.append_child(&ctrl);
+                    let _ = opts_box.append_child(&row);
+                }
+                (GameOptionKind::Choice { options, .. }, GameOptionValue::Choice(selected)) => {
+                    if spec.key == "track_id" {
+                        // Visual 3x3 Track Selector with live mini-track outlines
+                        let sec = doc.create_element("div").unwrap();
+                        sec.set_class_name("track-section");
+                        let lbl = doc.create_element("div").unwrap();
+                        lbl.set_class_name("opt-label");
+                        lbl.set_text_content(Some("Select Track (9 Circuits)"));
+                        let _ = sec.append_child(&lbl);
+
+                        let grid = doc.create_element("div").unwrap();
+                        grid.set_class_name("track-grid");
+
+                        for (idx, name) in options.iter().enumerate() {
+                            let tile: HtmlButtonElement =
+                                doc.create_element("button").unwrap().dyn_into().unwrap();
+                            tile.set_class_name(if idx as u8 == selected {
+                                "track-tile track-tile-active"
+                            } else {
+                                "track-tile"
+                            });
+
+                            let mini: HtmlCanvasElement =
+                                doc.create_element("canvas").unwrap().dyn_into().unwrap();
+                            mini.set_class_name("track-canvas");
+                            mini.set_width(116);
+                            mini.set_height(66);
+                            draw_mini_track_canvas(&mini, idx as u8);
+                            let _ = tile.append_child(&mini);
+
+                            let cap = doc.create_element("span").unwrap();
+                            cap.set_class_name("track-tile-name");
+                            cap.set_text_content(Some(name));
+                            let _ = tile.append_child(&cap);
+
+                            let state = Rc::clone(state);
+                            let key = spec.key.clone();
+                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                state.borrow().send(&ClientMessage::SetOption {
+                                    key: key.clone(),
+                                    value: GameOptionValue::Choice(idx as u8),
+                                });
+                            });
+                            let _ = tile.add_event_listener_with_callback(
+                                "click",
+                                cb.as_ref().unchecked_ref(),
+                            );
+                            cb.forget();
+                            let _ = grid.append_child(&tile);
+                        }
+
+                        let _ = sec.append_child(&grid);
+                        let _ = opts_box.append_child(&sec);
+                    } else {
+                        let row = doc.create_element("div").unwrap();
+                        row.set_class_name("option-row option-row-stack");
+                        row.set_inner_html(&format!(
+                            "<div class=\"opt-meta\">\
+                                   <div class=\"opt-label\">{}</div>\
+                                   <div class=\"opt-desc\">{}</div>\
+                                 </div>",
+                            escape_html(&spec.label),
+                            escape_html(&spec.description)
+                        ));
+
+                        let pills = doc.create_element("div").unwrap();
+                        pills.set_class_name("choice-pills");
+                        for (idx, opt_name) in options.iter().enumerate() {
+                            let b: HtmlButtonElement =
+                                doc.create_element("button").unwrap().dyn_into().unwrap();
+                            b.set_class_name(if idx as u8 == selected {
+                                "choice-pill choice-pill-active"
+                            } else {
+                                "choice-pill"
+                            });
+                            b.set_text_content(Some(opt_name));
+                            let state = Rc::clone(state);
+                            let key = spec.key.clone();
+                            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                                state.borrow().send(&ClientMessage::SetOption {
+                                    key: key.clone(),
+                                    value: GameOptionValue::Choice(idx as u8),
+                                });
+                            });
+                            let _ = b.add_event_listener_with_callback(
+                                "click",
+                                cb.as_ref().unchecked_ref(),
+                            );
+                            cb.forget();
+                            let _ = pills.append_child(&b);
+                        }
+                        let _ = row.append_child(&pills);
                         let _ = opts_box.append_child(&row);
                     }
-                    _ => {}
                 }
+                (GameOptionKind::Bool { .. }, GameOptionValue::Bool(val)) => {
+                    let row = doc.create_element("div").unwrap();
+                    row.set_class_name("option-row");
+                    row.set_inner_html(&format!(
+                        "<div class=\"opt-meta\">\
+                               <div class=\"opt-label\">{}</div>\
+                               <div class=\"opt-desc\">{}</div>\
+                             </div>",
+                        escape_html(&spec.label),
+                        escape_html(&spec.description)
+                    ));
+                    let toggle: HtmlButtonElement =
+                        doc.create_element("button").unwrap().dyn_into().unwrap();
+                    toggle.set_class_name(if val {
+                        "btn-toggle btn-toggle-on"
+                    } else {
+                        "btn-toggle"
+                    });
+                    toggle.set_text_content(Some(if val { "ON" } else { "OFF" }));
+                    let state = Rc::clone(state);
+                    let key = spec.key.clone();
+                    let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+                        state.borrow().send(&ClientMessage::SetOption {
+                            key: key.clone(),
+                            value: GameOptionValue::Bool(!val),
+                        });
+                    });
+                    let _ = toggle
+                        .add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+                    cb.forget();
+                    let _ = row.append_child(&toggle);
+                    let _ = opts_box.append_child(&row);
+                }
+                _ => {}
             }
-            let _ = card.append_child(&opts_box);
         }
-
-        // Toggle Invite QR button
-        let qr_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
-        qr_btn.set_class_name("btn btn-secondary");
-        qr_btn.set_text_content(Some(if lobby.invite_qr_visible {
-            "Hide Invite QR on TV"
-        } else {
-            "Show Invite QR on TV"
-        }));
-        {
-            let state = Rc::clone(state);
-            let next_visible = !lobby.invite_qr_visible;
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                state.borrow().send(&ClientMessage::ToggleInviteQr {
-                    visible: next_visible,
-                });
-            });
-            let _ = qr_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-        let _ = card.append_child(&qr_btn);
-
-        // Start Match / Race / Time Trial button
-        let start_btn: HtmlButtonElement =
-            doc.create_element("button").unwrap().dyn_into().unwrap();
-        start_btn.set_class_name("btn btn-primary");
-        start_btn.set_disabled(!lobby.can_start);
-        let ready_label = if is_racer {
-            if lobby.players.len() <= 1 {
-                "Start Time Trial"
-            } else {
-                "Start Race"
-            }
-        } else if lobby.selected_game == GameId::Battleship && lobby.players.len() <= 1 {
-            "Start vs. Admiral Bot"
-        } else {
-            "Start Match"
-        };
-        start_btn.set_text_content(Some(
-            lobby.start_block_reason.as_deref().unwrap_or(ready_label),
-        ));
-        {
-            let state = Rc::clone(state);
-            let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-                trigger_immersive_mode();
-                state.borrow().send(&ClientMessage::StartGame);
-            });
-            let _ =
-                start_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-            cb.forget();
-        }
-        let _ = card.append_child(&start_btn);
-
-        // Host "Turn Off Display (Sleep)" button with 2-tap safety confirmation
-        append_host_sleep_button(doc, &card, state);
-    } else {
-        let note = doc.create_element("p").unwrap();
-        note.set_class_name("hint");
-        note.set_text_content(Some("Waiting for Host to configure and start the match..."));
-        let _ = card.append_child(&note);
+        let _ = card.append_child(&opts_box);
     }
 
+    // Toggle Invite QR button
+    let qr_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    qr_btn.set_class_name("btn btn-secondary");
+    qr_btn.set_text_content(Some(if lobby.invite_qr_visible {
+        "Hide Join QR on TV"
+    } else {
+        "Show Join QR on TV"
+    }));
+    {
+        let state = Rc::clone(state);
+        let next_visible = !lobby.invite_qr_visible;
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state.borrow().send(&ClientMessage::ToggleInviteQr {
+                visible: next_visible,
+            });
+        });
+        let _ = qr_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = card.append_child(&qr_btn);
+
+    // Calibrate TV Screen (overscan margins) button
+    let cal_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    cal_btn.set_class_name("btn btn-secondary");
+    let cal_label = if lobby.calibration.is_zero() {
+        "Calibrate TV Screen Edges".to_string()
+    } else {
+        format!(
+            "Calibrate TV Screen ({:.1}% / {:.1}%)",
+            (lobby.calibration.left_tenths + lobby.calibration.right_tenths) as f32 / 20.0,
+            (lobby.calibration.top_tenths + lobby.calibration.bottom_tenths) as f32 / 20.0
+        )
+    };
+    cal_btn.set_text_content(Some(&cal_label));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state
+                .borrow()
+                .send(&ClientMessage::SetCalibrationMode { active: true });
+        });
+        let _ = cal_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = card.append_child(&cal_btn);
+
+    // Start Match / Race / Time Trial button
+    let start_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    start_btn.set_class_name("btn btn-primary");
+    start_btn.set_disabled(!lobby.can_start);
+    let ready_label = if is_racer {
+        if lobby.players.len() <= 1 {
+            "Start Time Trial"
+        } else {
+            "Start Race"
+        }
+    } else if lobby.selected_game == GameId::Battleship && lobby.players.len() <= 1 {
+        "Start vs. Admiral Bot"
+    } else {
+        "Start Match"
+    };
+    start_btn.set_text_content(Some(
+        lobby.start_block_reason.as_deref().unwrap_or(ready_label),
+    ));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            trigger_immersive_mode();
+            state.borrow().send(&ClientMessage::StartGame);
+        });
+        let _ = start_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = card.append_child(&start_btn);
+
+    // "Turn Off Display (Sleep)" button with 2-tap safety confirmation
+    append_host_sleep_button(doc, &card, state);
+
     let _ = root.append_child(&card);
+}
+
+fn render_calibration_card(
+    doc: &Document,
+    root: &Element,
+    state: &Rc<RefCell<ControllerState>>,
+    cal: DisplayCalibration,
+) {
+    let card = doc.create_element("section").unwrap();
+    card.set_class_name("card lobby-card");
+
+    let header = doc.create_element("div").unwrap();
+    header.set_class_name("header-row");
+    header.set_inner_html(
+        "<h1 class=\"title-sm\">TV SCREEN CALIBRATION</h1><span class=\"pill\">LIVE</span>",
+    );
+    let _ = card.append_child(&header);
+
+    let hint = doc.create_element("p").unwrap();
+    hint.set_class_name("hint");
+    hint.set_text_content(Some(
+        "Watch the TV and increase margins until all 4 yellow edges & arrows are cleanly visible.",
+    ));
+    let _ = card.append_child(&hint);
+
+    let grid = doc.create_element("div").unwrap();
+    grid.set_class_name("cal-grid");
+
+    let step: u16 = 5; // 0.5% per tap
+    let max_t = DisplayCalibration::MAX_TENTHS;
+
+    // Quick All-Edges stepper
+    let all_avg = (cal.left_tenths + cal.right_tenths + cal.top_tenths + cal.bottom_tenths) / 4;
+    append_cal_stepper_row(
+        doc,
+        &grid,
+        "All Edges",
+        "Shrink or expand all 4 sides together",
+        all_avg,
+        cal.is_zero(),
+        cal.left_tenths >= max_t
+            && cal.right_tenths >= max_t
+            && cal.top_tenths >= max_t
+            && cal.bottom_tenths >= max_t,
+        {
+            let state = Rc::clone(state);
+            move || {
+                let next = DisplayCalibration {
+                    left_tenths: cal.left_tenths.saturating_sub(step),
+                    right_tenths: cal.right_tenths.saturating_sub(step),
+                    top_tenths: cal.top_tenths.saturating_sub(step),
+                    bottom_tenths: cal.bottom_tenths.saturating_sub(step),
+                }
+                .clamped();
+                state
+                    .borrow()
+                    .send(&ClientMessage::SetDisplayCalibration(next));
+            }
+        },
+        {
+            let state = Rc::clone(state);
+            move || {
+                let next = DisplayCalibration {
+                    left_tenths: (cal.left_tenths + step).min(max_t),
+                    right_tenths: (cal.right_tenths + step).min(max_t),
+                    top_tenths: (cal.top_tenths + step).min(max_t),
+                    bottom_tenths: (cal.bottom_tenths + step).min(max_t),
+                }
+                .clamped();
+                state
+                    .borrow()
+                    .send(&ClientMessage::SetDisplayCalibration(next));
+            }
+        },
+    );
+
+    // Individual edges for fine tuning asymmetric TV overscan
+    for (label, cur, make_next) in [
+        (
+            "Top Edge",
+            cal.top_tenths,
+            (Box::new(move |v: u16| DisplayCalibration {
+                top_tenths: v,
+                ..cal
+            }) as Box<dyn Fn(u16) -> DisplayCalibration>),
+        ),
+        (
+            "Bottom Edge",
+            cal.bottom_tenths,
+            Box::new(move |v: u16| DisplayCalibration {
+                bottom_tenths: v,
+                ..cal
+            }),
+        ),
+        (
+            "Left Edge",
+            cal.left_tenths,
+            Box::new(move |v: u16| DisplayCalibration {
+                left_tenths: v,
+                ..cal
+            }),
+        ),
+        (
+            "Right Edge",
+            cal.right_tenths,
+            Box::new(move |v: u16| DisplayCalibration {
+                right_tenths: v,
+                ..cal
+            }),
+        ),
+    ] {
+        let make_rc = Rc::new(make_next);
+        let m1 = Rc::clone(&make_rc);
+        let m2 = Rc::clone(&make_rc);
+        let st1 = Rc::clone(state);
+        let st2 = Rc::clone(state);
+        append_cal_stepper_row(
+            doc,
+            &grid,
+            label,
+            "Fine-tune edge inset",
+            cur,
+            cur == 0,
+            cur >= max_t,
+            move || {
+                let next = m1(cur.saturating_sub(step)).clamped();
+                st1.borrow()
+                    .send(&ClientMessage::SetDisplayCalibration(next));
+            },
+            move || {
+                let next = m2((cur + step).min(max_t)).clamped();
+                st2.borrow()
+                    .send(&ClientMessage::SetDisplayCalibration(next));
+            },
+        );
+    }
+
+    let _ = card.append_child(&grid);
+
+    let actions = doc.create_element("div").unwrap();
+    actions.set_class_name("modal-actions");
+
+    let reset_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    reset_btn.set_class_name("btn btn-secondary");
+    reset_btn.set_text_content(Some("Reset (0%)"));
+    reset_btn.set_disabled(cal.is_zero());
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state.borrow().send(&ClientMessage::SetDisplayCalibration(
+                DisplayCalibration::default(),
+            ));
+        });
+        let _ = reset_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let done_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    done_btn.set_class_name("btn btn-primary");
+    done_btn.set_text_content(Some("Save & Done"));
+    {
+        let state = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            state
+                .borrow()
+                .send(&ClientMessage::SetCalibrationMode { active: false });
+        });
+        let _ = done_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = actions.append_child(&reset_btn);
+    let _ = actions.append_child(&done_btn);
+    let _ = card.append_child(&actions);
+    let _ = root.append_child(&card);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_cal_stepper_row(
+    doc: &Document,
+    parent: &Element,
+    label: &str,
+    desc: &str,
+    tenths: u16,
+    minus_disabled: bool,
+    plus_disabled: bool,
+    mut on_minus: impl FnMut() + 'static,
+    mut on_plus: impl FnMut() + 'static,
+) {
+    let row = doc.create_element("div").unwrap();
+    row.set_class_name("option-row");
+    row.set_inner_html(&format!(
+        "<div class=\"opt-meta\">\
+           <div class=\"opt-label\">{}</div>\
+           <div class=\"opt-desc\">{}</div>\
+         </div>",
+        escape_html(label),
+        escape_html(desc)
+    ));
+
+    let ctrl = doc.create_element("div").unwrap();
+    ctrl.set_class_name("stepper");
+
+    let minus: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    minus.set_class_name("btn-step");
+    minus.set_text_content(Some("-"));
+    minus.set_disabled(minus_disabled);
+    {
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| on_minus());
+        let _ = minus.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let readout = doc.create_element("span").unwrap();
+    readout.set_class_name("step-val");
+    readout.set_text_content(Some(&format!("{}.{}%", tenths / 10, tenths % 10)));
+
+    let plus: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    plus.set_class_name("btn-step");
+    plus.set_text_content(Some("+"));
+    plus.set_disabled(plus_disabled);
+    {
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| on_plus());
+        let _ = plus.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = ctrl.append_child(&minus);
+    let _ = ctrl.append_child(&readout);
+    let _ = ctrl.append_child(&plus);
+    let _ = row.append_child(&ctrl);
+    let _ = parent.append_child(&row);
+}
+
+fn append_air_hockey_control_section(
+    doc: &Document,
+    parent: &Element,
+    state: &Rc<RefCell<ControllerState>>,
+    in_game_modal: bool,
+) {
+    let (mode, sens) = {
+        let st = state.borrow();
+        (st.ah_mode, st.ah_sensitivity)
+    };
+    let sec = doc.create_element("div").unwrap();
+    sec.set_class_name("ctrl-section");
+
+    let title = doc.create_element("div").unwrap();
+    title.set_class_name("opt-label");
+    title.set_text_content(Some("Your Mallet Controls (This Phone)"));
+    let _ = sec.append_child(&title);
+
+    let mode_desc = doc.create_element("div").unwrap();
+    mode_desc.set_class_name("opt-desc");
+    mode_desc.set_text_content(Some(match mode {
+        AirHockeyControlMode::Absolute => {
+            "Absolute: touching the pad moves your mallet directly to that spot."
+        }
+        AirHockeyControlMode::Relative => {
+            "Relative: trackpad-style dragging — lift & reposition without jumping."
+        }
+    }));
+    let _ = sec.append_child(&mode_desc);
+
+    let pills = doc.create_element("div").unwrap();
+    pills.set_class_name("mode-pills");
+    for (m, label) in [
+        (AirHockeyControlMode::Absolute, "Absolute"),
+        (AirHockeyControlMode::Relative, "Relative"),
+    ] {
+        let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+        btn.set_class_name(if m == mode {
+            "choice-pill choice-pill-active"
+        } else {
+            "choice-pill"
+        });
+        btn.set_text_content(Some(label));
+        let st_c = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let s_val = {
+                let mut st = st_c.borrow_mut();
+                st.ah_mode = m;
+                st.ah_sensitivity
+            };
+            if let Ok(win) = window() {
+                save_air_hockey_prefs(&win, m, s_val);
+            }
+            if in_game_modal {
+                refresh_ah_settings_modal(&st_c);
+            } else {
+                render_app(&st_c);
+            }
+        });
+        let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+        let _ = pills.append_child(&btn);
+    }
+    let _ = sec.append_child(&pills);
+
+    // Sensitivity stepper (0.5x to 2.5x in 0.1x increments)
+    let sens_row = doc.create_element("div").unwrap();
+    sens_row.set_class_name("option-row");
+    sens_row.set_inner_html(
+        "<div class=\"opt-meta\">\
+           <div class=\"opt-label\">Sensitivity</div>\
+           <div class=\"opt-desc\">0.5× (precise) – 2.5× (fast flicks)</div>\
+         </div>",
+    );
+
+    let ctrl = doc.create_element("div").unwrap();
+    ctrl.set_class_name("stepper");
+
+    let sens_tenths = (sens * 10.0).round() as i32;
+    let min_tenths = (AIR_HOCKEY_MIN_SENSITIVITY * 10.0).round() as i32;
+    let max_tenths = (AIR_HOCKEY_MAX_SENSITIVITY * 10.0).round() as i32;
+
+    let minus: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    minus.set_class_name("btn-step");
+    minus.set_text_content(Some("-"));
+    minus.set_disabled(sens_tenths <= min_tenths);
+    {
+        let st_c = Rc::clone(state);
+        let next_s = ((sens_tenths - 1).max(min_tenths) as f32) / 10.0;
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let cur_mode = {
+                let mut st = st_c.borrow_mut();
+                st.ah_sensitivity = next_s;
+                st.ah_mode
+            };
+            if let Ok(win) = window() {
+                save_air_hockey_prefs(&win, cur_mode, next_s);
+            }
+            if in_game_modal {
+                refresh_ah_settings_modal(&st_c);
+            } else {
+                render_app(&st_c);
+            }
+        });
+        let _ = minus.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let readout = doc.create_element("span").unwrap();
+    readout.set_class_name("step-val");
+    readout.set_text_content(Some(&format!("{:.1}×", sens)));
+
+    let plus: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    plus.set_class_name("btn-step");
+    plus.set_text_content(Some("+"));
+    plus.set_disabled(sens_tenths >= max_tenths);
+    {
+        let st_c = Rc::clone(state);
+        let next_s = ((sens_tenths + 1).min(max_tenths) as f32) / 10.0;
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let cur_mode = {
+                let mut st = st_c.borrow_mut();
+                st.ah_sensitivity = next_s;
+                st.ah_mode
+            };
+            if let Ok(win) = window() {
+                save_air_hockey_prefs(&win, cur_mode, next_s);
+            }
+            if in_game_modal {
+                refresh_ah_settings_modal(&st_c);
+            } else {
+                render_app(&st_c);
+            }
+        });
+        let _ = plus.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = ctrl.append_child(&minus);
+    let _ = ctrl.append_child(&readout);
+    let _ = ctrl.append_child(&plus);
+    let _ = sens_row.append_child(&ctrl);
+    let _ = sec.append_child(&sens_row);
+    let _ = parent.append_child(&sec);
 }
 
 fn draw_mini_track_canvas(canvas: &HtmlCanvasElement, track_id: u8) {
@@ -896,6 +1384,142 @@ fn draw_mini_track_canvas(canvas: &HtmlCanvasElement, track_id: u8) {
 }
 
 // ---------------------------------------------------------------------------
+// Universal In-Game Abort Confirmation Modal
+// ---------------------------------------------------------------------------
+
+fn append_abort_modal(doc: &Document, container: &Element, state: &Rc<RefCell<ControllerState>>) {
+    let backdrop = doc.create_element("div").unwrap();
+    backdrop.set_id("abort-modal");
+    backdrop.set_class_name("modal-backdrop modal-hidden");
+
+    let card = doc.create_element("div").unwrap();
+    card.set_class_name("modal-card");
+    card.set_inner_html(
+        "<h2 class=\"modal-title\">Abort Match?</h2>\
+         <p class=\"hint\">Return everyone to the lobby and end the current game?</p>",
+    );
+
+    let actions = doc.create_element("div").unwrap();
+    actions.set_class_name("modal-actions");
+
+    let cancel_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    cancel_btn.set_class_name("btn btn-secondary");
+    cancel_btn.set_text_content(Some("Keep Playing"));
+    {
+        let st_c = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            set_abort_modal_open(&st_c, false);
+        });
+        let _ = cancel_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let confirm_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    confirm_btn.set_class_name("btn btn-danger");
+    confirm_btn.set_text_content(Some("Abort to Lobby"));
+    {
+        let st_c = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            set_abort_modal_open(&st_c, false);
+            st_c.borrow().send(&ClientMessage::AbortGame);
+        });
+        let _ = confirm_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let _ = actions.append_child(&cancel_btn);
+    let _ = actions.append_child(&confirm_btn);
+    let _ = card.append_child(&actions);
+    let _ = backdrop.append_child(&card);
+    let _ = container.append_child(&backdrop);
+}
+
+fn set_abort_modal_open(state: &Rc<RefCell<ControllerState>>, open: bool) {
+    {
+        let mut st = state.borrow_mut();
+        st.abort_modal_open = open;
+        if open {
+            st.ah_settings_open = false;
+            st.reset_active_inputs();
+        }
+    }
+    if let Ok(win) = window() {
+        if let Ok(doc) = document(&win) {
+            if let Some(el) = doc.get_element_by_id("abort-modal") {
+                el.set_class_name(if open {
+                    "modal-backdrop"
+                } else {
+                    "modal-backdrop modal-hidden"
+                });
+            }
+            if let Some(el) = doc.get_element_by_id("ah-settings-modal") {
+                if open {
+                    el.set_class_name("modal-backdrop modal-hidden");
+                }
+            }
+        }
+    }
+}
+
+fn make_abort_hud_button(
+    doc: &Document,
+    state: &Rc<RefCell<ControllerState>>,
+) -> HtmlButtonElement {
+    let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    btn.set_class_name("hud-btn hud-btn-abort");
+    let _ = btn.set_attribute("title", "Abort match");
+    btn.set_text_content(Some("✕"));
+    let st_c = Rc::clone(state);
+    let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+        ev.stop_propagation();
+        set_abort_modal_open(&st_c, true);
+    });
+    let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+    cb.forget();
+    btn
+}
+
+fn set_ah_settings_modal_open(state: &Rc<RefCell<ControllerState>>, open: bool) {
+    {
+        let mut st = state.borrow_mut();
+        st.ah_settings_open = open;
+        if open {
+            st.abort_modal_open = false;
+            st.reset_active_inputs();
+        }
+    }
+    if open {
+        refresh_ah_settings_modal(state);
+    }
+    if let Ok(win) = window() {
+        if let Ok(doc) = document(&win) {
+            if let Some(el) = doc.get_element_by_id("ah-settings-modal") {
+                el.set_class_name(if open {
+                    "modal-backdrop"
+                } else {
+                    "modal-backdrop modal-hidden"
+                });
+            }
+            if let Some(el) = doc.get_element_by_id("abort-modal") {
+                if open {
+                    el.set_class_name("modal-backdrop modal-hidden");
+                }
+            }
+        }
+    }
+}
+
+fn refresh_ah_settings_modal(state: &Rc<RefCell<ControllerState>>) {
+    let Ok(win) = window() else { return };
+    let Ok(doc) = document(&win) else { return };
+    let Some(body) = doc.get_element_by_id("ah-settings-body") else {
+        return;
+    };
+    body.set_inner_html("");
+    append_air_hockey_control_section(&doc, &body, state, true);
+}
+
+// ---------------------------------------------------------------------------
 // Air Hockey Touch Pad
 // ---------------------------------------------------------------------------
 
@@ -915,8 +1539,32 @@ fn render_air_hockey_pad(
 
     let hud = doc.create_element("div").unwrap();
     hud.set_id("live-hud");
-    hud.set_class_name("pad-hud");
-    hud.set_text_content(Some(side_name));
+    hud.set_class_name("pad-hud pad-hud-bar");
+
+    let gear_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    gear_btn.set_class_name("hud-btn");
+    let _ = gear_btn.set_attribute("title", "Mallet controls");
+    gear_btn.set_text_content(Some("⚙"));
+    {
+        let st_c = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+            ev.stop_propagation();
+            set_ah_settings_modal_open(&st_c, true);
+        });
+        let _ = gear_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+
+    let hud_text = doc.create_element("span").unwrap();
+    hud_text.set_id("live-hud-text");
+    hud_text.set_class_name("hud-center");
+    hud_text.set_text_content(Some(side_name));
+
+    let abort_btn = make_abort_hud_button(doc, state);
+
+    let _ = hud.append_child(&gear_btn);
+    let _ = hud.append_child(&hud_text);
+    let _ = hud.append_child(&abort_btn);
     let _ = wrap.append_child(&hud);
 
     let canvas: HtmlCanvasElement = doc.create_element("canvas").unwrap().dyn_into().unwrap();
@@ -926,6 +1574,36 @@ fn render_air_hockey_pad(
         Side::Right => "touch-pad side-right",
     });
     let _ = wrap.append_child(&canvas);
+
+    // In-game Air Hockey settings overlay
+    let settings_modal = doc.create_element("div").unwrap();
+    settings_modal.set_id("ah-settings-modal");
+    settings_modal.set_class_name("modal-backdrop modal-hidden");
+    let s_card = doc.create_element("div").unwrap();
+    s_card.set_class_name("modal-card");
+    let s_title = doc.create_element("h2").unwrap();
+    s_title.set_class_name("modal-title");
+    s_title.set_text_content(Some("Air Hockey Controls"));
+    let s_body = doc.create_element("div").unwrap();
+    s_body.set_id("ah-settings-body");
+    let done_btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    done_btn.set_class_name("btn btn-primary");
+    done_btn.set_text_content(Some("Done"));
+    {
+        let st_c = Rc::clone(state);
+        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+            set_ah_settings_modal_open(&st_c, false);
+        });
+        let _ = done_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+        cb.forget();
+    }
+    let _ = s_card.append_child(&s_title);
+    let _ = s_card.append_child(&s_body);
+    let _ = s_card.append_child(&done_btn);
+    let _ = settings_modal.append_child(&s_card);
+    let _ = wrap.append_child(&settings_modal);
+
+    append_abort_modal(doc, &wrap, state);
     let _ = root.append_child(&wrap);
 
     attach_air_hockey_pointer_handlers(&canvas, state);
@@ -933,25 +1611,21 @@ fn render_air_hockey_pad(
     update_live_hud(state);
 }
 
-const TOUCH_SENSITIVITY_GAIN: f32 = 1.25;
-
-fn apply_touch_sensitivity(raw_norm: f32) -> f32 {
-    (0.5 + (raw_norm - 0.5) * TOUCH_SENSITIVITY_GAIN).clamp(0.0, 1.0)
-}
-
 fn attach_air_hockey_pointer_handlers(
     canvas: &HtmlCanvasElement,
     state: &Rc<RefCell<ControllerState>>,
 ) {
-    let update_from_event =
+    let apply_absolute =
         |canvas: &HtmlCanvasElement, st: &mut ControllerState, ev: &PointerEvent| {
             let rect = canvas.get_bounding_client_rect();
             let w = rect.width().max(1.0);
             let h = rect.height().max(1.0);
             let raw_x = ((ev.client_x() as f64 - rect.left()) / w) as f32;
             let raw_y = ((ev.client_y() as f64 - rect.top()) / h) as f32;
-            st.touch_x = apply_touch_sensitivity(raw_x);
-            st.touch_y = apply_touch_sensitivity(raw_y);
+            st.touch_x = map_air_hockey_absolute(raw_x, st.ah_sensitivity);
+            st.touch_y = map_air_hockey_absolute(raw_y, st.ah_sensitivity);
+            st.ah_finger_x = raw_x.clamp(0.0, 1.0);
+            st.ah_finger_y = raw_y.clamp(0.0, 1.0);
             st.touching = true;
             st.dirty_touch = true;
         };
@@ -961,20 +1635,41 @@ fn attach_air_hockey_pointer_handlers(
         let c = canvas.clone();
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
             ev.prevent_default();
-            let _ = c.set_pointer_capture(ev.pointer_id());
             let mut st = state.borrow_mut();
+            if st.abort_modal_open || st.ah_settings_open {
+                return;
+            }
+            let _ = c.set_pointer_capture(ev.pointer_id());
             st.active_pointer_id = Some(ev.pointer_id());
-            update_from_event(&c, &mut st, &ev);
-            if st.ws.buffered_amount() == 0 {
-                st.input_seq = st.input_seq.wrapping_add(1);
-                let input = AirHockeyInput {
-                    seq: st.input_seq,
-                    x: st.touch_x,
-                    y: st.touch_y,
-                    touching: true,
-                };
-                st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
-                st.dirty_touch = false;
+
+            match st.ah_mode {
+                AirHockeyControlMode::Absolute => {
+                    apply_absolute(&c, &mut st, &ev);
+                    if st.ws.buffered_amount() == 0 {
+                        st.input_seq = st.input_seq.wrapping_add(1);
+                        let input = AirHockeyInput {
+                            seq: st.input_seq,
+                            x: st.touch_x,
+                            y: st.touch_y,
+                            touching: true,
+                        };
+                        st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
+                        st.dirty_touch = false;
+                    }
+                }
+                AirHockeyControlMode::Relative => {
+                    // Anchor touch without jumping mallet position
+                    let rect = c.get_bounding_client_rect();
+                    let w = rect.width().max(1.0);
+                    let h = rect.height().max(1.0);
+                    st.ah_last_client_x = ev.client_x() as f64;
+                    st.ah_last_client_y = ev.client_y() as f64;
+                    st.ah_finger_x =
+                        (((ev.client_x() as f64 - rect.left()) / w) as f32).clamp(0.0, 1.0);
+                    st.ah_finger_y =
+                        (((ev.client_y() as f64 - rect.top()) / h) as f32).clamp(0.0, 1.0);
+                    st.touching = true;
+                }
             }
         });
         let _ = canvas.add_event_listener_with_callback("pointerdown", cb.as_ref().unchecked_ref());
@@ -987,8 +1682,41 @@ fn attach_air_hockey_pointer_handlers(
         let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| {
             ev.prevent_default();
             let mut st = state.borrow_mut();
-            if st.active_pointer_id == Some(ev.pointer_id()) {
-                update_from_event(&c, &mut st, &ev);
+            if st.abort_modal_open || st.ah_settings_open {
+                return;
+            }
+            if st.active_pointer_id != Some(ev.pointer_id()) {
+                return;
+            }
+            match st.ah_mode {
+                AirHockeyControlMode::Absolute => {
+                    apply_absolute(&c, &mut st, &ev);
+                }
+                AirHockeyControlMode::Relative => {
+                    let rect = c.get_bounding_client_rect();
+                    let w = rect.width().max(1.0);
+                    let h = rect.height().max(1.0);
+                    let cx = ev.client_x() as f64;
+                    let cy = ev.client_y() as f64;
+                    let dx = (cx - st.ah_last_client_x) as f32;
+                    let dy = (cy - st.ah_last_client_y) as f32;
+                    st.ah_last_client_x = cx;
+                    st.ah_last_client_y = cy;
+                    st.ah_finger_x = (((cx - rect.left()) / w) as f32).clamp(0.0, 1.0);
+                    st.ah_finger_y = (((cy - rect.top()) / h) as f32).clamp(0.0, 1.0);
+                    let (nx, ny) = apply_air_hockey_relative(
+                        (st.touch_x, st.touch_y),
+                        dx,
+                        dy,
+                        w as f32,
+                        h as f32,
+                        st.ah_sensitivity,
+                    );
+                    st.touch_x = nx;
+                    st.touch_y = ny;
+                    st.touching = true;
+                    st.dirty_touch = true;
+                }
             }
         });
         let _ = canvas.add_event_listener_with_callback("pointermove", cb.as_ref().unchecked_ref());
@@ -1040,7 +1768,16 @@ fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) 
                     st.send(&ClientMessage::GameInput(GameInput::AirHockey(input)));
                     st.dirty_touch = false;
                 }
-                draw_touch_pad(st.touch_x, st.touch_y, st.touching, side);
+                draw_touch_pad(
+                    st.touch_x,
+                    st.touch_y,
+                    st.touching,
+                    side,
+                    st.ah_mode,
+                    st.ah_sensitivity,
+                    st.ah_finger_x,
+                    st.ah_finger_y,
+                );
                 true
             }
         };
@@ -1061,7 +1798,17 @@ fn ensure_air_hockey_raf_loop(state: &Rc<RefCell<ControllerState>>, side: Side) 
     }
 }
 
-fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
+#[allow(clippy::too_many_arguments)]
+fn draw_touch_pad(
+    nx: f32,
+    ny: f32,
+    touching: bool,
+    side: Side,
+    mode: AirHockeyControlMode,
+    sensitivity: f32,
+    finger_x: f32,
+    finger_y: f32,
+) {
     let Ok(win) = window() else { return };
     let Ok(doc) = document(&win) else { return };
     let Some(el) = doc.get_element_by_id("touch-pad") else {
@@ -1086,41 +1833,121 @@ fn draw_touch_pad(nx: f32, ny: f32, touching: bool, side: Side) {
         return;
     };
 
+    let wf = w as f64;
+    let hf = h as f64;
     ctx.set_fill_style_str("#0b1224");
-    ctx.fill_rect(0.0, 0.0, w as f64, h as f64);
-
-    let margin = (1.0 - (1.0 / TOUCH_SENSITIVITY_GAIN as f64)) * 0.5;
-    let gx = (w as f64) * margin;
-    let gy = (h as f64) * margin;
-    let gw = (w as f64) * (1.0 - 2.0 * margin);
-    let gh = (h as f64) * (1.0 - 2.0 * margin);
-    ctx.set_stroke_style_str("#1e293b");
-    ctx.set_line_width(2.0);
-    ctx.stroke_rect(gx, gy, gw, gh);
+    ctx.fill_rect(0.0, 0.0, wf, hf);
 
     let accent = match side {
         Side::Left => "#22d3ee",
         Side::Right => "#f43f5e",
     };
-    ctx.set_fill_style_str(accent);
-    match side {
-        Side::Left => ctx.fill_rect(gx + gw - 5.0, gy, 5.0, gh),
-        Side::Right => ctx.fill_rect(gx, gy, 5.0, gh),
+
+    match mode {
+        AirHockeyControlMode::Absolute => {
+            let gain = sensitivity.max(1.0) as f64;
+            let margin = ((1.0 - (1.0 / gain)) * 0.5).clamp(0.0, 0.36);
+            let gx = wf * margin;
+            let gy = hf * margin;
+            let gw = wf * (1.0 - 2.0 * margin);
+            let gh = hf * (1.0 - 2.0 * margin);
+            ctx.set_stroke_style_str("#1e293b");
+            ctx.set_line_width(2.0);
+            ctx.stroke_rect(gx, gy, gw, gh);
+
+            ctx.set_fill_style_str(accent);
+            match side {
+                Side::Left => ctx.fill_rect(gx + gw - 5.0, gy, 5.0, gh),
+                Side::Right => ctx.fill_rect(gx, gy, 5.0, gh),
+            }
+
+            let px = gx + (nx as f64) * gw;
+            let py = gy + (ny as f64) * gh;
+            let r = if touching { 42.0 } else { 30.0 };
+
+            ctx.begin_path();
+            let _ = ctx.arc(px, py, r, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(if touching { accent } else { "#334155" });
+            ctx.fill();
+
+            ctx.begin_path();
+            let _ = ctx.arc(px, py, r * 0.45, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str("#f8fafc");
+            ctx.fill();
+
+            ctx.set_font("700 12px system-ui, sans-serif");
+            ctx.set_text_align("center");
+            ctx.set_fill_style_str("#475569");
+            let _ = ctx.fill_text(
+                &format!("ABSOLUTE • {:.1}×", sensitivity),
+                wf * 0.5,
+                hf - 14.0,
+            );
+        }
+        AirHockeyControlMode::Relative => {
+            // Dotted trackpad texture
+            ctx.set_fill_style_str("#1e293b");
+            let step = 32.0;
+            let mut y = step;
+            while y < hf - 16.0 {
+                let mut x = step;
+                while x < wf - 16.0 {
+                    ctx.fill_rect(x - 1.0, y - 1.0, 2.0, 2.0);
+                    x += step;
+                }
+                y += step;
+            }
+
+            // Rink-half boundary frame showing live mallet location
+            let pad = 18.0;
+            let gx = pad;
+            let gy = pad;
+            let gw = (wf - pad * 2.0).max(20.0);
+            let gh = (hf - pad * 2.0).max(20.0);
+            ctx.set_stroke_style_str("#1e3a5f");
+            ctx.set_line_width(2.0);
+            ctx.stroke_rect(gx, gy, gw, gh);
+
+            ctx.set_fill_style_str(accent);
+            match side {
+                Side::Left => ctx.fill_rect(gx + gw - 5.0, gy, 5.0, gh),
+                Side::Right => ctx.fill_rect(gx, gy, 5.0, gh),
+            }
+
+            // Subtle finger halo while dragging
+            if touching {
+                let fx = (finger_x as f64) * wf;
+                let fy = (finger_y as f64) * hf;
+                ctx.begin_path();
+                let _ = ctx.arc(fx, fy, 34.0, 0.0, std::f64::consts::TAU);
+                ctx.set_stroke_style_str("rgba(148, 163, 184, 0.45)");
+                ctx.set_line_width(2.5);
+                ctx.stroke();
+            }
+
+            // Live mallet position indicator inside the rink half
+            let px = gx + (nx as f64) * gw;
+            let py = gy + (ny as f64) * gh;
+            let r = if touching { 34.0 } else { 28.0 };
+            ctx.begin_path();
+            let _ = ctx.arc(px, py, r, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str(if touching { accent } else { "#334155" });
+            ctx.fill();
+            ctx.begin_path();
+            let _ = ctx.arc(px, py, r * 0.45, 0.0, std::f64::consts::TAU);
+            ctx.set_fill_style_str("#f8fafc");
+            ctx.fill();
+
+            ctx.set_font("700 12px system-ui, sans-serif");
+            ctx.set_text_align("center");
+            ctx.set_fill_style_str("#64748b");
+            let _ = ctx.fill_text(
+                &format!("TRACKPAD (RELATIVE) • {:.1}×", sensitivity),
+                wf * 0.5,
+                hf - 14.0,
+            );
+        }
     }
-
-    let px = gx + (nx as f64) * gw;
-    let py = gy + (ny as f64) * gh;
-    let r = if touching { 42.0 } else { 30.0 };
-
-    ctx.begin_path();
-    let _ = ctx.arc(px, py, r, 0.0, std::f64::consts::TAU);
-    ctx.set_fill_style_str(if touching { accent } else { "#334155" });
-    ctx.fill();
-
-    ctx.begin_path();
-    let _ = ctx.arc(px, py, r * 0.45, 0.0, std::f64::consts::TAU);
-    ctx.set_fill_style_str("#f8fafc");
-    ctx.fill();
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,19 +1972,32 @@ fn render_racer_pad(
 
     let hud = doc.create_element("div").unwrap();
     hud.set_id("live-hud");
-    hud.set_class_name("pad-hud racer-hud");
+    hud.set_class_name("pad-hud racer-hud pad-hud-bar");
+
+    let spacer = doc.create_element("span").unwrap();
+    spacer.set_class_name("hud-spacer");
+
+    let hud_text = doc.create_element("span").unwrap();
+    hud_text.set_id("live-hud-text");
+    hud_text.set_class_name("hud-center");
     let mode = if time_trial { "TIME TRIAL" } else { "RACE" };
-    hud.set_inner_html(&format!(
+    hud_text.set_inner_html(&format!(
         "<span class=\"player-swatch\" style=\"background:{};\"></span><span>{} — READY</span>",
         car_color.css_hex(),
         mode
     ));
+
+    let abort_btn = make_abort_hud_button(doc, state);
+    let _ = hud.append_child(&spacer);
+    let _ = hud.append_child(&hud_text);
+    let _ = hud.append_child(&abort_btn);
     let _ = wrap.append_child(&hud);
 
     let canvas: HtmlCanvasElement = doc.create_element("canvas").unwrap().dyn_into().unwrap();
     canvas.set_id("racer-pad");
     canvas.set_class_name("touch-pad");
     let _ = wrap.append_child(&canvas);
+    append_abort_modal(doc, &wrap, state);
     let _ = root.append_child(&wrap);
 
     attach_racer_pointer_handlers(&canvas, state);
@@ -1207,6 +2047,9 @@ fn attach_racer_pointer_handlers(canvas: &HtmlCanvasElement, state: &Rc<RefCell<
             let is_left = rel_x < rect.width() * RACER_SPLIT_RATIO;
 
             let mut st = state.borrow_mut();
+            if st.abort_modal_open {
+                return;
+            }
             if is_left {
                 if st.throttle_pointer_id.is_none() {
                     st.throttle_pointer_id = Some(ev.pointer_id());
@@ -1546,7 +2389,13 @@ fn render_battleship_pad(
     let hud = doc.create_element("div").unwrap();
     hud.set_id("live-hud");
     hud.set_class_name("bs-hud bs-hud-deploy");
-    hud.set_text_content(Some("Loading Battleship..."));
+    let hud_text = doc.create_element("span").unwrap();
+    hud_text.set_id("live-hud-text");
+    hud_text.set_class_name("bs-hud-inner");
+    hud_text.set_text_content(Some("Loading Battleship..."));
+    let abort_btn = make_abort_hud_button(doc, state);
+    let _ = hud.append_child(&hud_text);
+    let _ = hud.append_child(&abort_btn);
     let _ = shell.append_child(&hud);
 
     // Inline feedback notice (invalid placement etc.)
@@ -1766,6 +2615,7 @@ fn render_battleship_pad(
     }
     let _ = battle_panel.append_child(&fire_btn);
     let _ = shell.append_child(&battle_panel);
+    append_abort_modal(doc, &shell, state);
 
     let _ = root.append_child(&shell);
 
@@ -1922,7 +2772,7 @@ fn update_battleship_ui(doc: &Document, state: &Rc<RefCell<ControllerState>>) {
         (hud, st.bs_selected_ship, st.bs_orientation, st.bs_tab)
     };
 
-    // 1. Update top HUD bar
+    // 1. Update top HUD bar (preserving the abort button!)
     if let Some(el) = doc.get_element_by_id("live-hud") {
         let hud_cls = match hud.phase {
             BattleshipPhase::Placement => {
@@ -1938,6 +2788,8 @@ fn update_battleship_ui(doc: &Document, state: &Rc<RefCell<ControllerState>>) {
             _ => "bs-hud bs-hud-wait",
         };
         el.set_class_name(hud_cls);
+    }
+    if let Some(el) = doc.get_element_by_id("live-hud-text") {
         el.set_inner_html(&format!(
             "<span class=\"bs-hud-msg\">{}</span>\
              <span class=\"bs-hud-counts\">You: {} &bull; Enemy: {}</span>",
@@ -2365,7 +3217,7 @@ fn draw_battleship_phone_board(
 fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
     let Ok(win) = window() else { return };
     let Ok(doc) = document(&win) else { return };
-    let Some(el) = doc.get_element_by_id("live-hud") else {
+    let Some(el) = doc.get_element_by_id("live-hud-text") else {
         return;
     };
     let st = state.borrow();
@@ -2434,14 +3286,12 @@ fn update_live_hud(state: &Rc<RefCell<ControllerState>>) {
 }
 
 fn render_post_game(doc: &Document, root: &Element, state: &Rc<RefCell<ControllerState>>) {
-    let (is_host, summary) = {
+    let summary = {
         let st = state.borrow();
-        let s = st
-            .outcome
+        st.outcome
             .as_ref()
             .map(|o| o.summary.clone())
-            .unwrap_or_else(|| "Match complete!".into());
-        (st.is_host(), s)
+            .unwrap_or_else(|| "Match complete!".into())
     };
 
     let card = doc.create_element("section").unwrap();
@@ -2452,26 +3302,18 @@ fn render_post_game(doc: &Document, root: &Element, state: &Rc<RefCell<Controlle
         escape_html(&summary)
     ));
 
-    if is_host {
-        let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
-        btn.set_class_name("btn btn-primary");
-        btn.set_text_content(Some("Back to Lobby"));
-        let btn_state = Rc::clone(state);
-        let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
-            btn_state.borrow().send(&ClientMessage::ReturnToLobby);
-        });
-        let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
-        cb.forget();
-        let _ = card.append_child(&btn);
+    let btn: HtmlButtonElement = doc.create_element("button").unwrap().dyn_into().unwrap();
+    btn.set_class_name("btn btn-primary");
+    btn.set_text_content(Some("Back to Lobby"));
+    let btn_state = Rc::clone(state);
+    let cb = Closure::<dyn FnMut(Event)>::new(move |_| {
+        btn_state.borrow().send(&ClientMessage::ReturnToLobby);
+    });
+    let _ = btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+    cb.forget();
+    let _ = card.append_child(&btn);
 
-        // Allow Host to also turn off display directly from post-game screen
-        append_host_sleep_button(doc, &card, state);
-    } else {
-        let p = doc.create_element("p").unwrap();
-        p.set_class_name("hint");
-        p.set_text_content(Some("Waiting for Host to return to lobby..."));
-        let _ = card.append_child(&p);
-    }
+    append_host_sleep_button(doc, &card, state);
 
     let _ = root.append_child(&card);
 }
@@ -2542,6 +3384,47 @@ fn trigger_landscape_lock() {
 
 fn trigger_unlock_orientation() {
     call_window_helper("__couchdeckUnlockOrientation");
+}
+
+fn trigger_goal_vibrate() {
+    call_window_helper("__couchdeckVibrateGoal");
+}
+
+fn load_air_hockey_prefs(win: &Window) -> (AirHockeyControlMode, f32) {
+    let Ok(Some(storage)) = win.local_storage() else {
+        return (
+            AirHockeyControlMode::Absolute,
+            AIR_HOCKEY_DEFAULT_SENSITIVITY,
+        );
+    };
+    let mode = match storage
+        .get_item("couchdeck_ah_mode")
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("relative") => AirHockeyControlMode::Relative,
+        _ => AirHockeyControlMode::Absolute,
+    };
+    let sens = storage
+        .get_item("couchdeck_ah_sens")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| v.clamp(AIR_HOCKEY_MIN_SENSITIVITY, AIR_HOCKEY_MAX_SENSITIVITY))
+        .unwrap_or(AIR_HOCKEY_DEFAULT_SENSITIVITY);
+    (mode, sens)
+}
+
+fn save_air_hockey_prefs(win: &Window, mode: AirHockeyControlMode, sens: f32) {
+    if let Ok(Some(storage)) = win.local_storage() {
+        let mode_str = match mode {
+            AirHockeyControlMode::Absolute => "absolute",
+            AirHockeyControlMode::Relative => "relative",
+        };
+        let _ = storage.set_item("couchdeck_ah_mode", mode_str);
+        let _ = storage.set_item("couchdeck_ah_sens", &format!("{:.1}", sens));
+    }
 }
 
 fn window() -> Result<Window, JsValue> {

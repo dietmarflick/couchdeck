@@ -1,12 +1,13 @@
 use crate::games::{AudioCommand, GameTickOutput, Minigame, PlayerSlot};
 use protocol::{
-    AirHockeyHudState, AirHockeyInput, AirHockeyRenderState, GameHudSnapshot, GameId, GameInput,
-    GameOptionKind, GameOptionSpec, GameOptionValue, GameRenderSnapshot, MatchOutcome, MatchPhase,
-    MinigameMetadata, ObstacleShape, ObstacleSnapshot, PlayerId, Side, TouchLayoutSpec,
+    AirHockeyHudState, AirHockeyImpactEffect, AirHockeyImpactKind, AirHockeyInput,
+    AirHockeyRenderState, GameHudSnapshot, GameId, GameInput, GameOptionKind, GameOptionSpec,
+    GameOptionValue, GameRenderSnapshot, MatchOutcome, MatchPhase, MinigameMetadata, ObstacleShape,
+    ObstacleSnapshot, PlayerId, Side, TouchLayoutSpec,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::TAU;
 
 pub const OPT_MATCH_DURATION: &str = "match_duration_secs";
@@ -33,6 +34,9 @@ pub const RESTITUTION_OBSTACLE: f32 = 0.95;
 pub const GOAL_PAUSE_SECS: f32 = 1.2;
 
 const OBSTACLE_ZONE_MAX_X: f32 = 0.68;
+const MAX_PUCK_TRAIL_POINTS: usize = 12;
+const PUCK_TRAIL_SAMPLE_SECS: f32 = 0.010;
+const MAX_IMPACT_EFFECTS: usize = 10;
 
 #[derive(Debug, Clone, Copy)]
 struct Vec2 {
@@ -154,6 +158,7 @@ struct MovingObstacle {
     angle: f32,
     angular_vel: f32,
     shape: ObstacleShape,
+    hit_flash: f32,
 }
 
 impl MovingObstacle {
@@ -164,6 +169,7 @@ impl MovingObstacle {
             radius: self.radius,
             angle: self.angle,
             shape: self.shape,
+            hit_flash: self.hit_flash,
         }
     }
 }
@@ -174,6 +180,15 @@ pub struct AirHockeyGame {
     left: Mallet,
     right: Mallet,
     obstacles: Vec<MovingObstacle>,
+    puck_trail: VecDeque<(f32, f32)>,
+    trail_accum_secs: f32,
+    impacts: Vec<AirHockeyImpactEffect>,
+    shake_intensity: f32,
+    goal_flash_side: Option<Side>,
+    last_hit_side: Option<Side>,
+    match_elapsed_secs: f32,
+    last_countdown_sec: Option<u8>,
+    pending_puck_drop_audio: bool,
     score_left: u8,
     score_right: u8,
     remaining_secs: f32,
@@ -200,6 +215,15 @@ impl AirHockeyGame {
             left: Mallet::new(PlayerId(1), "Left".into(), Side::Left),
             right: Mallet::new(PlayerId(2), "Right".into(), Side::Right),
             obstacles: Vec::new(),
+            puck_trail: VecDeque::with_capacity(MAX_PUCK_TRAIL_POINTS),
+            trail_accum_secs: 0.0,
+            impacts: Vec::with_capacity(MAX_IMPACT_EFFECTS),
+            shake_intensity: 0.0,
+            goal_flash_side: None,
+            last_hit_side: None,
+            match_elapsed_secs: 0.0,
+            last_countdown_sec: None,
+            pending_puck_drop_audio: false,
             score_left: 0,
             score_right: 0,
             remaining_secs: 120.0,
@@ -301,6 +325,7 @@ impl AirHockeyGame {
                 angle: rng.random_range(0.0_f32..TAU),
                 angular_vel,
                 shape,
+                hit_flash: 0.0,
             });
         }
     }
@@ -312,6 +337,16 @@ impl AirHockeyGame {
             None => Vec2::ZERO,
         };
         self.puck_vel = Vec2::ZERO;
+        self.puck_trail.clear();
+        self.trail_accum_secs = 0.0;
+        self.last_hit_side = None;
+    }
+
+    fn push_impact(impacts: &mut Vec<AirHockeyImpactEffect>, effect: AirHockeyImpactEffect) {
+        if impacts.len() >= MAX_IMPACT_EFFECTS {
+            impacts.remove(0);
+        }
+        impacts.push(effect);
     }
 
     fn build_outcome(&self) -> MatchOutcome {
@@ -363,6 +398,7 @@ impl AirHockeyGame {
         for obs in &mut self.obstacles {
             obs.pos = obs.pos.add(obs.vel.scale(dt));
             obs.angle = (obs.angle + obs.angular_vel * dt).rem_euclid(TAU);
+            obs.hit_flash = (obs.hit_flash - dt * 4.0).max(0.0);
 
             let max_x = OBSTACLE_ZONE_MAX_X - obs.radius;
             let max_y = RINK_HALF_H - obs.radius - 0.02;
@@ -414,12 +450,17 @@ impl AirHockeyGame {
     /// - Fast strikes add progressive arcade elasticity (up to 1.38x) for crisp shots.
     /// - Fast incoming pucks rebound crisply off stationary mallets (~0.88 restitution),
     ///   while very slow pucks can be cleanly trapped/controlled.
+    #[allow(clippy::too_many_arguments)]
     fn apply_mallet_collision_impulse(
         puck_vel: &mut Vec2,
         mallet_vel: Vec2,
         normal: Vec2,
-        puck_x: f32,
+        contact_pos: Vec2,
+        side: Side,
         audio: &mut Vec<AudioCommand>,
+        impacts: &mut Vec<AirHockeyImpactEffect>,
+        shake_intensity: &mut f32,
+        last_hit_side: &mut Option<Side>,
     ) -> bool {
         let vp_n = puck_vel.dot(normal);
         let vm_n = mallet_vel.dot(normal);
@@ -446,15 +487,36 @@ impl AirHockeyGame {
 
         *puck_vel = new_vp_t.add(normal.scale(new_vp_n));
         cap_speed(puck_vel, MAX_PUCK_SPEED);
+        *last_hit_side = Some(side);
 
         if closing > 0.08 {
+            let intensity = (closing / MAX_PUCK_SPEED).clamp(0.06, 1.0);
             emit_impact(
                 audio,
                 AudioCommand::PuckMalletImpact {
-                    intensity: (closing / MAX_PUCK_SPEED).clamp(0.06, 1.0),
-                    pan: puck_x.clamp(-1.0, 1.0),
+                    intensity,
+                    pan: contact_pos.x.clamp(-1.0, 1.0),
                 },
             );
+            if closing > 0.16 {
+                Self::push_impact(
+                    impacts,
+                    AirHockeyImpactEffect {
+                        x: contact_pos.x,
+                        y: contact_pos.y,
+                        nx: normal.x,
+                        ny: normal.y,
+                        age: 0.0,
+                        max_age: 0.24 + intensity * 0.16,
+                        intensity,
+                        kind: AirHockeyImpactKind::Mallet,
+                        color_side: Some(side),
+                    },
+                );
+            }
+            if intensity > 0.72 {
+                *shake_intensity = shake_intensity.max(0.42 + (intensity - 0.72) * 1.1);
+            }
         }
         true
     }
@@ -469,8 +531,12 @@ impl AirHockeyGame {
         mallet_prev: Vec2,
         mallet_curr: Vec2,
         mallet_vel: Vec2,
+        side: Side,
         sub_dt: f32,
         audio: &mut Vec<AudioCommand>,
+        impacts: &mut Vec<AirHockeyImpactEffect>,
+        shake_intensity: &mut f32,
+        last_hit_side: &mut Option<Side>,
     ) {
         let combined_r = PUCK_RADIUS + MALLET_RADIUS;
         let dp = puck_prev.sub(mallet_prev);
@@ -480,13 +546,18 @@ impl AirHockeyGame {
             let m_at_toi = mallet_prev.add(mallet_vel.scale(toi));
             let p_at_toi = puck_prev.add(puck_vel.scale(toi));
             let contact_normal = p_at_toi.sub(m_at_toi).normalized();
+            let contact_pt = m_at_toi.add(contact_normal.scale(MALLET_RADIUS));
 
             if Self::apply_mallet_collision_impulse(
                 puck_vel,
                 mallet_vel,
                 contact_normal,
-                p_at_toi.x,
+                contact_pt,
+                side,
                 audio,
+                impacts,
+                shake_intensity,
+                last_hit_side,
             ) {
                 let rem_dt = (sub_dt - toi).max(0.0);
                 *puck_pos = m_at_toi
@@ -506,12 +577,23 @@ impl AirHockeyGame {
                 Vec2::new(1.0, 0.0)
             };
             *puck_pos = mallet_curr.add(normal.scale(combined_r + 1e-4));
-            Self::apply_mallet_collision_impulse(puck_vel, mallet_vel, normal, puck_pos.x, audio);
+            let contact_pt = mallet_curr.add(normal.scale(MALLET_RADIUS));
+            Self::apply_mallet_collision_impulse(
+                puck_vel,
+                mallet_vel,
+                normal,
+                contact_pt,
+                side,
+                audio,
+                impacts,
+                shake_intensity,
+                last_hit_side,
+            );
         }
     }
 
     fn resolve_puck_obstacles(&mut self, audio: &mut Vec<AudioCommand>) {
-        for obs in &self.obstacles {
+        for obs in &mut self.obstacles {
             let hit = match obs.shape {
                 ObstacleShape::Circle => {
                     collide_circle_circle(self.puck_pos, PUCK_RADIUS, obs.pos, obs.radius)
@@ -542,11 +624,29 @@ impl AirHockeyGame {
                         .puck_vel
                         .sub(normal.scale((1.0 + RESTITUTION_OBSTACLE) * vn));
                     cap_speed(&mut self.puck_vel, MAX_PUCK_SPEED);
+                    let intensity = (impact_speed / MAX_PUCK_SPEED).clamp(0.08, 1.0);
+                    obs.hit_flash = 1.0;
+                    let contact_pt = self.puck_pos.sub(normal.scale(PUCK_RADIUS));
+                    Self::push_impact(
+                        &mut self.impacts,
+                        AirHockeyImpactEffect {
+                            x: contact_pt.x,
+                            y: contact_pt.y,
+                            nx: normal.x,
+                            ny: normal.y,
+                            age: 0.0,
+                            max_age: 0.28,
+                            intensity,
+                            kind: AirHockeyImpactKind::Obstacle,
+                            color_side: None,
+                        },
+                    );
                     emit_impact(
                         audio,
                         AudioCommand::PuckObstacleImpact {
-                            intensity: (impact_speed / MAX_PUCK_SPEED).clamp(0.08, 1.0),
+                            intensity,
                             pan: self.puck_pos.x.clamp(-1.0, 1.0),
+                            shape: obs.shape,
                         },
                     );
                 }
@@ -563,10 +663,25 @@ impl AirHockeyGame {
             let impact = self.puck_vel.y.abs();
             self.puck_vel.y = self.puck_vel.y.abs() * RESTITUTION_WALL;
             if impact > 0.05 {
+                let intensity = (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0);
+                Self::push_impact(
+                    &mut self.impacts,
+                    AirHockeyImpactEffect {
+                        x: self.puck_pos.x,
+                        y: -RINK_HALF_H,
+                        nx: 0.0,
+                        ny: 1.0,
+                        age: 0.0,
+                        max_age: 0.22,
+                        intensity,
+                        kind: AirHockeyImpactKind::Rail,
+                        color_side: self.last_hit_side,
+                    },
+                );
                 emit_impact(
                     audio,
                     AudioCommand::PuckRailImpact {
-                        intensity: (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0),
+                        intensity,
                         pan: self.puck_pos.x.clamp(-1.0, 1.0),
                     },
                 );
@@ -576,10 +691,25 @@ impl AirHockeyGame {
             let impact = self.puck_vel.y.abs();
             self.puck_vel.y = -self.puck_vel.y.abs() * RESTITUTION_WALL;
             if impact > 0.05 {
+                let intensity = (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0);
+                Self::push_impact(
+                    &mut self.impacts,
+                    AirHockeyImpactEffect {
+                        x: self.puck_pos.x,
+                        y: RINK_HALF_H,
+                        nx: 0.0,
+                        ny: -1.0,
+                        age: 0.0,
+                        max_age: 0.22,
+                        intensity,
+                        kind: AirHockeyImpactKind::Rail,
+                        color_side: self.last_hit_side,
+                    },
+                );
                 emit_impact(
                     audio,
                     AudioCommand::PuckRailImpact {
-                        intensity: (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0),
+                        intensity,
                         pan: self.puck_pos.x.clamp(-1.0, 1.0),
                     },
                 );
@@ -604,11 +734,29 @@ impl AirHockeyGame {
                     self.puck_vel = self
                         .puck_vel
                         .sub(normal.scale((1.0 + RESTITUTION_WALL) * vn));
+                    let intensity = (impact / MAX_PUCK_SPEED).clamp(0.10, 1.0);
+                    Self::push_impact(
+                        &mut self.impacts,
+                        AirHockeyImpactEffect {
+                            x: post.x,
+                            y: post.y,
+                            nx: normal.x,
+                            ny: normal.y,
+                            age: 0.0,
+                            max_age: 0.34,
+                            intensity,
+                            kind: AirHockeyImpactKind::GoalPost,
+                            color_side: None,
+                        },
+                    );
+                    if intensity > 0.55 {
+                        self.shake_intensity = self.shake_intensity.max(0.32);
+                    }
                     emit_impact(
                         audio,
-                        AudioCommand::PuckRailImpact {
-                            intensity: (impact / MAX_PUCK_SPEED).clamp(0.08, 1.0),
-                            pan: self.puck_pos.x.clamp(-1.0, 1.0),
+                        AudioCommand::PuckPostImpact {
+                            intensity,
+                            pan: post.x.clamp(-1.0, 1.0),
                         },
                     );
                 }
@@ -629,10 +777,25 @@ impl AirHockeyGame {
                 let impact = self.puck_vel.x.abs();
                 self.puck_vel.x = self.puck_vel.x.abs() * RESTITUTION_WALL;
                 if impact > 0.05 {
+                    let intensity = (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0);
+                    Self::push_impact(
+                        &mut self.impacts,
+                        AirHockeyImpactEffect {
+                            x: -RINK_HALF_W,
+                            y: self.puck_pos.y,
+                            nx: 1.0,
+                            ny: 0.0,
+                            age: 0.0,
+                            max_age: 0.22,
+                            intensity,
+                            kind: AirHockeyImpactKind::Rail,
+                            color_side: self.last_hit_side,
+                        },
+                    );
                     emit_impact(
                         audio,
                         AudioCommand::PuckRailImpact {
-                            intensity: (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0),
+                            intensity,
                             pan: -1.0,
                         },
                     );
@@ -648,10 +811,25 @@ impl AirHockeyGame {
                 let impact = self.puck_vel.x.abs();
                 self.puck_vel.x = -self.puck_vel.x.abs() * RESTITUTION_WALL;
                 if impact > 0.05 {
+                    let intensity = (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0);
+                    Self::push_impact(
+                        &mut self.impacts,
+                        AirHockeyImpactEffect {
+                            x: RINK_HALF_W,
+                            y: self.puck_pos.y,
+                            nx: -1.0,
+                            ny: 0.0,
+                            age: 0.0,
+                            max_age: 0.22,
+                            intensity,
+                            kind: AirHockeyImpactKind::Rail,
+                            color_side: self.last_hit_side,
+                        },
+                    );
                     emit_impact(
                         audio,
                         AudioCommand::PuckRailImpact {
-                            intensity: (impact / MAX_PUCK_SPEED).clamp(0.06, 1.0),
+                            intensity,
                             pan: 1.0,
                         },
                     );
@@ -712,6 +890,13 @@ impl Minigame for AirHockeyGame {
         self.remaining_secs = duration;
         self.goal_pause_secs = 0.0;
         self.phase = MatchPhase::Playing;
+        self.impacts.clear();
+        self.shake_intensity = 0.0;
+        self.goal_flash_side = None;
+        self.last_hit_side = None;
+        self.match_elapsed_secs = 0.0;
+        self.last_countdown_sec = None;
+        self.pending_puck_drop_audio = true;
         self.reset_puck(None);
         self.spawn_obstacles(obstacle_count);
         Ok(())
@@ -736,6 +921,18 @@ impl Minigame for AirHockeyGame {
             return out;
         }
 
+        self.match_elapsed_secs += dt_secs;
+        self.shake_intensity = (self.shake_intensity - dt_secs * 5.5).max(0.0);
+        for imp in &mut self.impacts {
+            imp.age += dt_secs;
+        }
+        self.impacts.retain(|imp| imp.age < imp.max_age);
+
+        if self.pending_puck_drop_audio {
+            self.pending_puck_drop_audio = false;
+            out.audio_commands.push(AudioCommand::PuckDrop);
+        }
+
         // Handle post-goal faceoff pause (mallets can still position, timer paused).
         if self.phase == MatchPhase::GoalPause {
             Self::step_mallet(&mut self.left, dt_secs);
@@ -744,11 +941,17 @@ impl Minigame for AirHockeyGame {
             self.goal_pause_secs -= dt_secs;
             if self.goal_pause_secs <= 0.0 {
                 self.goal_pause_secs = 0.0;
+                self.goal_flash_side = None;
                 self.phase = MatchPhase::Playing;
+                out.audio_commands.push(AudioCommand::PuckDrop);
             }
             out.audio_commands.push(AudioCommand::MalletMotion {
                 left_speed: self.left.vel.len(),
                 right_speed: self.right.vel.len(),
+            });
+            out.audio_commands.push(AudioCommand::PuckGlide {
+                speed: 0.0,
+                pan: 0.0,
             });
             return out;
         }
@@ -759,9 +962,18 @@ impl Minigame for AirHockeyGame {
             self.phase = MatchPhase::Finished;
             let outcome = self.build_outcome();
             out.audio_commands.push(AudioCommand::SilenceContinuous);
-            out.audio_commands.push(AudioCommand::MatchEnded);
+            out.audio_commands.push(AudioCommand::AirHockeyBuzzer);
             out.finished = Some(outcome);
             return out;
+        }
+
+        // Final-10-seconds countdown ticks
+        let ceil_sec = self.remaining_secs.ceil() as u32;
+        if (1..=10).contains(&ceil_sec) && self.last_countdown_sec != Some(ceil_sec as u8) {
+            self.last_countdown_sec = Some(ceil_sec as u8);
+            out.audio_commands.push(AudioCommand::CountdownTick {
+                urgent: ceil_sec <= 3,
+            });
         }
 
         // Adaptive sub-stepping prevents tunneling even on extreme velocity spikes.
@@ -794,8 +1006,12 @@ impl Minigame for AirHockeyGame {
                 left_prev,
                 self.left.pos,
                 self.left.vel,
+                Side::Left,
                 sub_dt,
                 &mut out.audio_commands,
+                &mut self.impacts,
+                &mut self.shake_intensity,
+                &mut self.last_hit_side,
             );
             Self::resolve_puck_mallet_swept(
                 puck_prev,
@@ -804,13 +1020,42 @@ impl Minigame for AirHockeyGame {
                 right_prev,
                 self.right.pos,
                 self.right.vel,
+                Side::Right,
                 sub_dt,
                 &mut out.audio_commands,
+                &mut self.impacts,
+                &mut self.shake_intensity,
+                &mut self.last_hit_side,
             );
 
             // Obstacles & rails/goals
             self.resolve_puck_obstacles(&mut out.audio_commands);
             if let Some(scorer) = self.resolve_walls_and_goals(&mut out.audio_commands) {
+                let goal_x = match scorer {
+                    Side::Left => RINK_HALF_W,
+                    Side::Right => -RINK_HALF_W,
+                };
+                let goal_nx = match scorer {
+                    Side::Left => -1.0,
+                    Side::Right => 1.0,
+                };
+                let goal_y = self.puck_pos.y.clamp(-GOAL_HALF_H, GOAL_HALF_H);
+                Self::push_impact(
+                    &mut self.impacts,
+                    AirHockeyImpactEffect {
+                        x: goal_x,
+                        y: goal_y,
+                        nx: goal_nx,
+                        ny: 0.0,
+                        age: 0.0,
+                        max_age: 0.90,
+                        intensity: 1.0,
+                        kind: AirHockeyImpactKind::Goal,
+                        color_side: Some(scorer),
+                    },
+                );
+                self.shake_intensity = 1.0;
+                self.goal_flash_side = Some(scorer);
                 match scorer {
                     Side::Left => self.score_left = self.score_left.saturating_add(1),
                     Side::Right => self.score_right = self.score_right.saturating_add(1),
@@ -828,9 +1073,30 @@ impl Minigame for AirHockeyGame {
             }
         }
 
+        // Sample puck comet trail
+        if self.phase == MatchPhase::Playing {
+            self.trail_accum_secs += dt_secs;
+            if self.trail_accum_secs >= PUCK_TRAIL_SAMPLE_SECS {
+                self.trail_accum_secs = 0.0;
+                if self.puck_vel.len() > 0.12 {
+                    if self.puck_trail.len() >= MAX_PUCK_TRAIL_POINTS {
+                        self.puck_trail.pop_front();
+                    }
+                    self.puck_trail
+                        .push_back((self.puck_pos.x, self.puck_pos.y));
+                } else if !self.puck_trail.is_empty() {
+                    self.puck_trail.pop_front();
+                }
+            }
+        }
+
         out.audio_commands.push(AudioCommand::MalletMotion {
             left_speed: self.left.vel.len(),
             right_speed: self.right.vel.len(),
+        });
+        out.audio_commands.push(AudioCommand::PuckGlide {
+            speed: self.puck_vel.len(),
+            pan: self.puck_pos.x.clamp(-1.0, 1.0),
         });
 
         out
@@ -848,6 +1114,11 @@ impl Minigame for AirHockeyGame {
     }
 
     fn render_snapshot(&self) -> GameRenderSnapshot {
+        let goal_flash_progress = if self.phase == MatchPhase::GoalPause && GOAL_PAUSE_SECS > 0.0 {
+            (1.0 - self.goal_pause_secs / GOAL_PAUSE_SECS).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         GameRenderSnapshot::AirHockey(AirHockeyRenderState {
             puck_x: self.puck_pos.x,
             puck_y: self.puck_pos.y,
@@ -855,15 +1126,26 @@ impl Minigame for AirHockeyGame {
             puck_vy: self.puck_vel.y,
             left_x: self.left.pos.x,
             left_y: self.left.pos.y,
+            left_vx: self.left.vel.x,
+            left_vy: self.left.vel.y,
             left_speed: self.left.vel.len(),
             right_x: self.right.pos.x,
             right_y: self.right.pos.y,
+            right_vx: self.right.vel.x,
+            right_vy: self.right.vel.y,
             right_speed: self.right.vel.len(),
             obstacles: self
                 .obstacles
                 .iter()
                 .map(MovingObstacle::snapshot)
                 .collect(),
+            puck_trail: self.puck_trail.iter().copied().collect(),
+            impacts: self.impacts.clone(),
+            shake_intensity: self.shake_intensity,
+            goal_flash_side: self.goal_flash_side,
+            goal_flash_progress,
+            last_hit_side: self.last_hit_side,
+            match_elapsed_secs: self.match_elapsed_secs,
             score_left: self.score_left,
             score_right: self.score_right,
             remaining_secs: self.remaining_secs,
@@ -912,6 +1194,7 @@ pub fn interpolate_air_hockey(
                         radius: c.radius,
                         angle: p.angle + da * t,
                         shape: c.shape,
+                        hit_flash: lerp(p.hit_flash, c.hit_flash),
                     };
                 }
             }
@@ -919,18 +1202,40 @@ pub fn interpolate_air_hockey(
         })
         .collect();
 
+    // Avoid interpolating across a goal puck reset jump.
+    let puck_jump = (curr.puck_x - prev.puck_x).hypot(curr.puck_y - prev.puck_y);
+    let (puck_x, puck_y) = if puck_jump > 0.4 {
+        (curr.puck_x, curr.puck_y)
+    } else {
+        (
+            lerp(prev.puck_x, curr.puck_x),
+            lerp(prev.puck_y, curr.puck_y),
+        )
+    };
+
     AirHockeyRenderState {
-        puck_x: lerp(prev.puck_x, curr.puck_x),
-        puck_y: lerp(prev.puck_y, curr.puck_y),
+        puck_x,
+        puck_y,
         puck_vx: curr.puck_vx,
         puck_vy: curr.puck_vy,
         left_x: lerp(prev.left_x, curr.left_x),
         left_y: lerp(prev.left_y, curr.left_y),
+        left_vx: lerp(prev.left_vx, curr.left_vx),
+        left_vy: lerp(prev.left_vy, curr.left_vy),
         left_speed: lerp(prev.left_speed, curr.left_speed),
         right_x: lerp(prev.right_x, curr.right_x),
         right_y: lerp(prev.right_y, curr.right_y),
+        right_vx: lerp(prev.right_vx, curr.right_vx),
+        right_vy: lerp(prev.right_vy, curr.right_vy),
         right_speed: lerp(prev.right_speed, curr.right_speed),
         obstacles,
+        puck_trail: curr.puck_trail.clone(),
+        impacts: curr.impacts.clone(),
+        shake_intensity: lerp(prev.shake_intensity, curr.shake_intensity),
+        goal_flash_side: curr.goal_flash_side,
+        goal_flash_progress: lerp(prev.goal_flash_progress, curr.goal_flash_progress),
+        last_hit_side: curr.last_hit_side,
+        match_elapsed_secs: lerp(prev.match_elapsed_secs, curr.match_elapsed_secs),
         score_left: curr.score_left,
         score_right: curr.score_right,
         remaining_secs: curr.remaining_secs,
@@ -1257,6 +1562,7 @@ mod tests {
                 angle: 0.35,
                 angular_vel: 0.0,
                 shape,
+                hit_flash: 0.0,
             });
             game.puck_pos = Vec2::new(-0.1, 0.0);
             game.puck_vel = Vec2::new(1.8, 0.0);
@@ -1432,5 +1738,81 @@ mod tests {
             "fast puck should rebound crisply off stationary mallet, got vx={:.3}",
             game.puck_vel.x
         );
+    }
+
+    #[test]
+    fn vfx_trail_impacts_goal_post_and_final_countdown_audio_trigger() {
+        let mut game = AirHockeyGame::with_seed(31);
+        game.start(&two_players(), &opts(30, 0)).unwrap();
+
+        // First tick should emit PuckDrop
+        let first = game.tick(1.0 / 120.0);
+        assert!(
+            first
+                .audio_commands
+                .iter()
+                .any(|c| matches!(c, AudioCommand::PuckDrop)),
+            "expected PuckDrop on match start"
+        );
+
+        // Aim puck straight at right top goal post (+1.0, +GOAL_HALF_H)
+        game.right.pos = Vec2::new(0.5, -0.35);
+        game.right.target = game.right.pos;
+        game.puck_pos = Vec2::new(0.70, GOAL_HALF_H);
+        game.puck_vel = Vec2::new(2.4, 0.0);
+
+        let mut saw_post_audio = false;
+        let mut saw_post_impact = false;
+        for _ in 0..40 {
+            let out = game.tick(1.0 / 120.0);
+            if out
+                .audio_commands
+                .iter()
+                .any(|c| matches!(c, AudioCommand::PuckPostImpact { .. }))
+            {
+                saw_post_audio = true;
+            }
+            if game
+                .impacts
+                .iter()
+                .any(|i| i.kind == AirHockeyImpactKind::GoalPost)
+            {
+                saw_post_impact = true;
+            }
+        }
+        assert!(saw_post_audio, "expected PuckPostImpact audio");
+        assert!(saw_post_impact, "expected GoalPost visual impact");
+        assert!(
+            !game.puck_trail.is_empty(),
+            "fast moving puck should populate trail"
+        );
+
+        // Advance timer into final 3 seconds -> urgent CountdownTick & buzzer at 0
+        game.remaining_secs = 2.05;
+        let mut saw_urgent_tick = false;
+        let mut saw_buzzer = false;
+        for _ in 0..300 {
+            let out = game.tick(1.0 / 120.0);
+            if out
+                .audio_commands
+                .iter()
+                .any(|c| matches!(c, AudioCommand::CountdownTick { urgent: true }))
+            {
+                saw_urgent_tick = true;
+            }
+            if out
+                .audio_commands
+                .iter()
+                .any(|c| matches!(c, AudioCommand::AirHockeyBuzzer))
+            {
+                saw_buzzer = true;
+                break;
+            }
+        }
+        assert!(
+            saw_urgent_tick,
+            "expected urgent countdown tick in final 3s"
+        );
+        assert!(saw_buzzer, "expected AirHockeyBuzzer on match completion");
     }
 }

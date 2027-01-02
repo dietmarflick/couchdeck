@@ -93,8 +93,9 @@
       <!-- Authenticated Controls -->
       <div id="controls" style="display:none; flex-direction:column; gap:12px;">
         <button id="toggle-btn" class="btn btn-start">Start Engine &amp; Turn On Display</button>
+        <button id="abort-btn" class="btn btn-secondary" style="display:none; border-color:#f97316; color:#fdba74;">Abort Active Match</button>
         <div id="active-links" class="links" style="display:none;">
-          <a id="host-link" class="btn btn-primary" href="#">Open Host Controller</a>
+          <a id="host-link" class="btn btn-primary" href="#">Open Controller</a>
           <a class="btn btn-secondary" href="/tv">TV Preview</a>
         </div>
         <button id="logout-btn" class="btn btn-ghost">Lock / Log Out</button>
@@ -118,6 +119,7 @@
     const pwInput = document.getElementById("pw-input");
     const controls = document.getElementById("controls");
     const toggleBtn = document.getElementById("toggle-btn");
+    const abortBtn = document.getElementById("abort-btn");
     const activeLinks = document.getElementById("active-links");
     const hostLink = document.getElementById("host-link");
     const verEl = document.getElementById("ver");
@@ -160,6 +162,8 @@
         if (st.engine_running) {
           toggleBtn.className = "btn btn-stop";
           toggleBtn.textContent = busy ? "Stopping..." : "Stop Engine & Turn Off Display";
+          abortBtn.style.display = st.phase === "Playing" ? "inline-block" : "none";
+          abortBtn.disabled = busy;
           if (st.host_url) {
             hostLink.href = st.host_url;
             activeLinks.style.display = "grid";
@@ -169,6 +173,7 @@
         } else {
           toggleBtn.className = "btn btn-start";
           toggleBtn.textContent = busy ? "Starting..." : "Start Engine & Turn On Display";
+          abortBtn.style.display = "none";
           activeLinks.style.display = "none";
         }
       } else {
@@ -223,6 +228,28 @@
         if (!res.ok) {
           showBanner(data.error || "Action failed.", true);
         } else {
+          renderStatus(data);
+        }
+      } catch (_) {
+        showBanner("Request failed.", true);
+      } finally {
+        busy = false;
+        await fetchStatus();
+      }
+    });
+
+    abortBtn.addEventListener("click", async () => {
+      if (busy || !currentStatus || !currentStatus.engine_running) return;
+      busy = true;
+      showBanner("", false);
+      renderStatus(currentStatus);
+      try {
+        const res = await fetch("/api/admin/abort", { method: "POST", credentials: "same-origin" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showBanner(data.error || "Abort failed.", true);
+        } else {
+          showBanner("Active match aborted — returned to lobby.", false);
           renderStatus(data);
         }
       } catch (_) {

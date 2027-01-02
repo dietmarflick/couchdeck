@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
-use crate::tv::TvBackend;
+use crate::tv::{compute_calibrated_viewport, TvBackend};
+use protocol::DisplayCalibration;
 use std::fs::{File, OpenOptions};
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
@@ -293,6 +294,7 @@ pub struct DrmBackend {
     front: usize,
     initialized_crtc: bool,
     restore_on_drop: bool,
+    x_lut: Vec<usize>,
 }
 
 unsafe impl Send for DrmBackend {}
@@ -502,6 +504,7 @@ impl DrmBackend {
             front: 0,
             initialized_crtc: false,
             restore_on_drop: true,
+            x_lut: Vec::with_capacity(w as usize),
         })
     }
 }
@@ -516,31 +519,59 @@ impl TvBackend for DrmBackend {
         src_w: usize,
         src_h: usize,
         pixels: &[u32],
+        calibration: DisplayCalibration,
     ) -> Result<(), String> {
         let back_idx = 1 - self.front;
         let buf = &self.buffers[back_idx];
         let dst_w = buf.width as usize;
         let dst_h = buf.height as usize;
         let pitch_u32 = (buf.pitch as usize) / 4;
+        let cal = calibration.clamped();
+        let (ml, mt, inner_w, inner_h) = compute_calibrated_viewport(dst_w, dst_h, cal);
 
-        // Nearest-neighbor scale from logical 1280x720 canvas to active TV HDMI mode.
+        // Precompute horizontal source pixel LUT so inner loop avoids integer division.
+        self.x_lut.clear();
+        self.x_lut.reserve(inner_w);
+        for dx in 0..inner_w {
+            self.x_lut.push(dx * src_w / inner_w);
+        }
+
+        // Scale logical 1280x720 canvas into the calibrated safe-area inside the HDMI framebuffer.
         unsafe {
             let dst = std::slice::from_raw_parts_mut(buf.map as *mut u32, pitch_u32 * dst_h);
-            if dst_w == src_w && dst_h == src_h {
+            if cal.is_zero() && dst_w == src_w && dst_h == src_h {
                 for y in 0..dst_h {
                     let s_off = y * src_w;
                     let d_off = y * pitch_u32;
                     dst[d_off..d_off + dst_w].copy_from_slice(&pixels[s_off..s_off + src_w]);
                 }
             } else {
-                for dy in 0..dst_h {
-                    let sy = dy * src_h / dst_h;
+                // Fill top overscan border
+                for dy in 0..mt {
+                    let d_row = dy * pitch_u32;
+                    dst[d_row..d_row + dst_w].fill(0);
+                }
+                // Active calibrated region with black left/right borders
+                let mr_start = ml + inner_w;
+                for iy in 0..inner_h {
+                    let dy = mt + iy;
+                    let sy = iy * src_h / inner_h;
                     let s_row = sy * src_w;
                     let d_row = dy * pitch_u32;
-                    for dx in 0..dst_w {
-                        let sx = dx * src_w / dst_w;
-                        dst[d_row + dx] = pixels[s_row + sx];
+                    if ml > 0 {
+                        dst[d_row..d_row + ml].fill(0);
                     }
+                    for (dx, &sx) in self.x_lut.iter().enumerate() {
+                        dst[d_row + ml + dx] = pixels[s_row + sx];
+                    }
+                    if mr_start < dst_w {
+                        dst[d_row + mr_start..d_row + dst_w].fill(0);
+                    }
+                }
+                // Fill bottom overscan border
+                for dy in (mt + inner_h)..dst_h {
+                    let d_row = dy * pitch_u32;
+                    dst[d_row..d_row + dst_w].fill(0);
                 }
             }
         }
