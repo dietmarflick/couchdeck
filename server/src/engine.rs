@@ -161,7 +161,7 @@ impl EngineController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
+    use protocol::{ClientMessage, PlayerId, ServerMessage, PROTOCOL_VERSION};
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -206,28 +206,21 @@ mod tests {
             .handle_hello(PROTOCOL_VERSION, &host_token, None, htx)
             .await
             .unwrap();
+        // Disconnected/unknown player cannot stop the engine
         let (ptx, mut prx) = mpsc::unbounded_channel();
         let p2_id = runtime
             .handle_hello(PROTOCOL_VERSION, &join_token, None, ptx)
             .await
             .unwrap();
-
-        // Non-host cannot stop the engine
         runtime
-            .handle_message(p2_id, ClientMessage::StopEngine)
+            .handle_message(PlayerId(999), ClientMessage::StopEngine)
             .await;
         assert!(engine.is_running());
-        let mut saw_error = false;
-        while let Ok(msg) = prx.try_recv() {
-            if matches!(msg, ServerMessage::Error { .. }) {
-                saw_error = true;
-            }
-        }
-        assert!(saw_error, "non-host StopEngine should return an error");
 
-        // Host sends StopEngine -> transitions cleanly to standby
+        // Any connected player (including p2) can stop the engine cleanly
+        let _ = prx.try_recv();
         runtime
-            .handle_message(host_id, ClientMessage::StopEngine)
+            .handle_message(p2_id, ClientMessage::StopEngine)
             .await;
         for _ in 0..50 {
             if !engine.is_running() {
@@ -237,5 +230,6 @@ mod tests {
         }
         assert!(!engine.is_running());
         assert!(!runtime.current_tv_snapshot().engine_running);
+        let _ = host_id;
     }
 }

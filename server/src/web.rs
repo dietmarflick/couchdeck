@@ -38,6 +38,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/admin/logout", post(serve_admin_logout))
         .route("/api/admin/start", post(serve_admin_start))
         .route("/api/admin/stop", post(serve_admin_stop))
+        .route("/api/admin/abort", post(serve_admin_abort))
         .route("/ws", get(ws_controller_upgrade))
         .route("/ws/tv", get(ws_tv_upgrade))
         .route("/{*path}", get(serve_static))
@@ -229,6 +230,22 @@ async fn serve_admin_stop(State(state): State<WebState>, headers: HeaderMap) -> 
             .into_response();
     }
     state.engine.stop(true).await;
+    let body = build_admin_status_json(&state, true).await;
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+async fn serve_admin_abort(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if !state
+        .admin
+        .is_authenticated_cookie(cookie_header_str(&headers))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Authentication required." })),
+        )
+            .into_response();
+    }
+    state.runtime.admin_abort_game().await;
     let body = build_admin_status_json(&state, true).await;
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -456,5 +473,9 @@ mod tests {
         let stopped = serve_admin_stop(State(state.clone()), authed_headers.clone()).await;
         assert_eq!(stopped.status(), StatusCode::OK);
         assert!(!state.engine.is_running());
+
+        // Unauthenticated abort -> 401
+        let unauth_abort = serve_admin_abort(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(unauth_abort.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -8,10 +8,14 @@
     * { box-sizing: border-box; }
     html, body {
       margin: 0; width: 100%; height: 100%; overflow: hidden;
-      background: #0a0f1e; color: #f8fafc;
+      background: #000000; color: #f8fafc;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
-    #root { width: 100%; height: 100%; display: flex; flex-direction: column; }
+    #viewport { width: 100%; height: 100%; background: #000000; display: flex; }
+    #root { width: 100%; height: 100%; display: flex; flex-direction: column; background: #0a0f1e; position: relative; overflow: hidden; }
+    #calibration-canvas {
+      display: none; width: 100%; height: 100%; position: absolute; inset: 0; z-index: 20;
+    }
     .topbar {
       height: 68px; background: #111930; border-bottom: 1px solid #1e293b;
       display: flex; align-items: center; justify-content: space-between; padding: 0 32px;
@@ -71,7 +75,9 @@
   </style>
 </head>
 <body>
+  <div id="viewport">
   <div id="root">
+    <canvas id="calibration-canvas"></canvas>
     <div id="standby-wrap">
       <h1 class="standby-title">STANDBY — DISPLAY OFF</h1>
       <p class="standby-sub">Game engine and HDMI display are stopped (0% CPU).</p>
@@ -108,6 +114,7 @@
       <canvas id="rink"></canvas>
     </div>
   </div>
+  </div>
 
   <script>
     const CAR_COLORS = {
@@ -129,6 +136,7 @@
 
     let tracks = [];
     let cachedTrackBg = { id: -1, w: 0, h: 0, canvas: null };
+    let cachedRinkBg = { w: 0, h: 0, canvas: null };
 
     fetch("/api/tracks.json")
       .then(r => r.json())
@@ -165,18 +173,122 @@
         .replace(/"/g, "&quot;");
     }
 
+    function applyCalibration(cal) {
+      const vp = document.getElementById("viewport");
+      if (!cal) {
+        vp.style.padding = "0";
+        return;
+      }
+      const l = (cal.left_tenths || 0) / 10;
+      const r = (cal.right_tenths || 0) / 10;
+      const t = (cal.top_tenths || 0) / 10;
+      const b = (cal.bottom_tenths || 0) / 10;
+      vp.style.padding = `${t}vh ${r}vw ${b}vh ${l}vw`;
+    }
+
+    function drawCalibrationOverlay(cal) {
+      const canvas = document.getElementById("calibration-canvas");
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#071022";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.strokeStyle = "#132340";
+      ctx.lineWidth = 1;
+      for (let x = 80; x < w; x += 80) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+      }
+      for (let y = 80; y < h; y += 80) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+      }
+
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(2, 2, w - 4, h - 4);
+      ctx.strokeStyle = "#22d3ee";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(18, 18, w - 36, h - 36);
+
+      const bl = 72, bt = 8;
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillRect(0, 0, bl, bt); ctx.fillRect(0, 0, bt, bl);
+      ctx.fillRect(w - bl, 0, bl, bt); ctx.fillRect(w - bt, 0, bt, bl);
+      ctx.fillRect(0, h - bt, bl, bt); ctx.fillRect(0, h - bl, bt, bl);
+      ctx.fillRect(w - bl, h - bt, bl, bt); ctx.fillRect(w - bt, h - bl, bt, bl);
+
+      const cx = w / 2, cy = h / 2;
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 5;
+      ctx.lineCap = "round";
+      const arrow = (x1, y1, x2, y2, hx1, hy1, hx2, hy2) => {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+        ctx.moveTo(hx1, hy1); ctx.lineTo(x2, y2); ctx.lineTo(hx2, hy2);
+        ctx.stroke();
+      };
+      arrow(cx, 56, cx, 6, cx - 16, 22, cx + 16, 22);
+      arrow(cx, h - 56, cx, h - 6, cx - 16, h - 22, cx + 16, h - 22);
+      arrow(56, cy, 6, cy, 22, cy - 16, 22, cy + 16);
+      arrow(w - 56, cy, w - 6, cy, w - 22, cy - 16, w - 22, cy + 16);
+
+      const cw = Math.min(640, w - 120), ch = 220;
+      const bx = (w - cw) / 2, by = (h - ch) / 2;
+      ctx.fillStyle = "rgba(13, 22, 43, 0.94)";
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, cw, ch, 14);
+      ctx.fill();
+      ctx.stroke();
+
+      const fmt = v => `${((v || 0) / 10).toFixed(1)}%`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#38bdf8";
+      ctx.font = "800 28px system-ui, sans-serif";
+      ctx.fillText("TV SCREEN CALIBRATION", cx, by + 48);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "600 16px system-ui, sans-serif";
+      ctx.fillText("Adjust on phone until all 4 yellow edges & arrows are visible", cx, by + 84);
+      ctx.fillStyle = "#facc15";
+      ctx.font = "800 22px system-ui, sans-serif";
+      ctx.fillText(`TOP ${fmt(cal.top_tenths)}  •  BOTTOM ${fmt(cal.bottom_tenths)}`, cx, by + 130);
+      ctx.fillText(`LEFT ${fmt(cal.left_tenths)}  •  RIGHT ${fmt(cal.right_tenths)}`, cx, by + 164);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "600 15px system-ui, sans-serif";
+      ctx.fillText("Tap Save & Done on your phone when finished", cx, by + 198);
+    }
+
     function updateView(snap) {
+      applyCalibration(snap.calibration);
+
       const standbyWrap = document.getElementById("standby-wrap");
       const lobbyWrap = document.getElementById("lobby-wrap");
       const arenaWrap = document.getElementById("arena-wrap");
+      const calCanvas = document.getElementById("calibration-canvas");
 
       if (snap.engine_running === false) {
+        calCanvas.style.display = "none";
         standbyWrap.style.display = "flex";
         lobbyWrap.style.display = "none";
         arenaWrap.style.display = "none";
         return;
       }
       standbyWrap.style.display = "none";
+
+      if (snap.calibrating && snap.lobby.phase !== "Playing") {
+        calCanvas.style.display = "block";
+        lobbyWrap.style.display = "none";
+        arenaWrap.style.display = "none";
+        drawCalibrationOverlay(snap.calibration || {});
+        return;
+      }
+      calCanvas.style.display = "none";
 
       const isPlayingAh = snap.lobby.phase === "Playing" && snap.game && snap.game.AirHockey;
       const isPlayingRacer = snap.lobby.phase === "Playing" && snap.game && snap.game.TopDownRacer;
@@ -191,10 +303,13 @@
         const secs = Math.max(0, Math.ceil(g.remaining_secs));
         const mm = String(Math.floor(secs / 60)).padStart(2, "0");
         const ss = String(secs % 60).padStart(2, "0");
+        const clutch = g.phase === "Playing" && g.remaining_secs <= 10.0;
+        const timerColor = clutch && Math.sin((g.match_elapsed_secs || 0) * 10) > 0 ? "#ef4444" : "#fbbf24";
+        const scoreColor = g.goal_flash_side === "Left" ? "#22d3ee" : g.goal_flash_side === "Right" ? "#f43f5e" : "#f8fafc";
         document.getElementById("hud").innerHTML = `
           <span style="color:#22d3ee;">${escapeHtml(g.left_name)}</span>
-          <span>${g.score_left} &nbsp;-&nbsp; ${g.score_right}</span>
-          <span style="color:#fbbf24;">${mm}:${ss}</span>
+          <span style="color:${scoreColor};">${g.score_left} &nbsp;-&nbsp; ${g.score_right}</span>
+          <span style="color:${timerColor};">${mm}:${ss}</span>
           <span style="color:#f43f5e;">${escapeHtml(g.right_name)}</span>`;
         drawRink(g);
         return;
@@ -236,7 +351,7 @@
       if (snap.lobby.phase === "PostGame" && snap.outcome) {
         document.getElementById("qr-caption").textContent = "MATCH COMPLETE";
         document.getElementById("qr-box").innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:#0f172a;font-size:1.35rem;font-weight:800;text-align:center;padding:16px;">${escapeHtml(snap.outcome.summary)}</div>`;
-        document.getElementById("qr-url").textContent = "Host can return to Lobby";
+        document.getElementById("qr-url").textContent = "Any player can return to Lobby";
         lastQrUrl = null;
       } else if (snap.qr_url) {
         document.getElementById("qr-caption").textContent = snap.qr_caption || "Scan QR";
@@ -248,7 +363,7 @@
       } else {
         document.getElementById("qr-caption").textContent = "Invite QR Hidden";
         document.getElementById("qr-box").innerHTML = "";
-        document.getElementById("qr-url").textContent = "Host can toggle Invite QR";
+        document.getElementById("qr-url").textContent = "Any player can toggle Invite QR";
         lastQrUrl = null;
       }
 
@@ -303,10 +418,10 @@
       } else {
         st.style.color = "#22c55e";
         st.textContent = isRacer && snap.lobby.players.length === 1
-          ? "Ready! Host can start Time Trial."
+          ? "Ready! Any player can start Time Trial."
           : selGame === "Battleship" && snap.lobby.players.length === 1
-            ? "Ready! Host can start vs. Admiral Bot."
-            : "Ready! Host can press Start Match.";
+            ? "Ready! Tap Start vs. Admiral Bot on phone."
+            : "Ready! Any player can press Start Match.";
       }
     }
 
@@ -566,17 +681,22 @@
       }
     }
 
-    function drawRink(g) {
-      const canvas = document.getElementById("rink");
-      const rect = canvas.getBoundingClientRect();
-      const w = Math.max(1, Math.floor(rect.width));
-      const h = Math.max(1, Math.floor(rect.height));
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#0a0f1e";
+    function blendHex(c1, c2, t) {
+      const f = Math.max(0, Math.min(1, t));
+      const a = parseInt(c1.slice(1), 16), b = parseInt(c2.slice(1), 16);
+      const r = Math.round(((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * f);
+      const g = Math.round(((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * f);
+      const bl = Math.round((a & 255) + ((b & 255) - (a & 255)) * f);
+      return `rgb(${r},${g},${bl})`;
+    }
+
+    function buildOffscreenRink(w, h) {
+      const off = document.createElement("canvas");
+      off.width = w;
+      off.height = h;
+      const ctx = off.getContext("2d");
+
+      ctx.fillStyle = "#070d1b";
       ctx.fillRect(0, 0, w, h);
 
       const scale = Math.min((w - 64) / 2.0, (h - 48) / 1.0);
@@ -587,43 +707,179 @@
       const toX = x => ox + (x + 1.0) * scale;
       const toY = y => oy + (y + 0.5) * scale;
 
-      ctx.fillStyle = "#0e172b";
+      ctx.fillStyle = "#0b1326";
       ctx.fillRect(ox, oy, rw, rh);
-      ctx.strokeStyle = "#334155";
-      ctx.lineWidth = 6;
-      ctx.strokeRect(ox, oy, rw, rh);
 
+      // Subtle vertical ice sheen stripes
+      ctx.fillStyle = "rgba(18, 30, 58, 0.72)";
+      const bandW = rw / 20;
+      for (let i = 0; i < 20; i += 2) {
+        ctx.fillRect(ox + i * bandW, oy, bandW, rh);
+      }
+
+      // Half-tinted neon rails
+      ctx.fillStyle = "#164e63";
+      ctx.fillRect(ox, oy, rw / 2, 6);
+      ctx.fillRect(ox, oy + rh - 6, rw / 2, 6);
+      ctx.fillRect(ox, oy, 6, rh);
+      ctx.fillStyle = "#6b1230";
+      ctx.fillRect(ox + rw / 2, oy, rw / 2, 6);
+      ctx.fillRect(ox + rw / 2, oy + rh - 6, rw / 2, 6);
+      ctx.fillRect(ox + rw - 6, oy, 6, rh);
+
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(ox - 2, oy - 2, rw + 4, rh + 4);
+
+      // Centerline & double faceoff rings
       ctx.strokeStyle = "#1e3a5f";
       ctx.lineWidth = 4;
       ctx.beginPath();
-      ctx.moveTo(toX(0), oy);
-      ctx.lineTo(toX(0), oy + rh);
+      ctx.moveTo(toX(0), oy + 6);
+      ctx.lineTo(toX(0), oy + rh - 6);
       ctx.stroke();
       ctx.beginPath();
       ctx.arc(toX(0), toY(0), 0.16 * scale, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(toX(0), toY(0), 0.045 * scale, 0, Math.PI * 2);
+      ctx.stroke();
 
+      // 4 faceoff dots
+      for (const [fx, fy, col] of [
+        [-0.55, -0.25, "#22d3ee"], [-0.55, 0.25, "#22d3ee"],
+        [0.55, -0.25, "#f43f5e"], [0.55, 0.25, "#f43f5e"],
+      ]) {
+        ctx.save();
+        ctx.globalAlpha = 0.22;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(toX(fx), toY(fy), 0.065 * scale, 0, Math.PI * 2); ctx.stroke();
+        ctx.globalAlpha = 0.48;
+        ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(toX(fx), toY(fy), 5, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+
+      // Goalie creases
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ox, oy, rw, rh);
+      ctx.clip();
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.30)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(toX(-1.0), toY(0), 0.18 * 1.18 * scale, -Math.PI / 2, Math.PI / 2); ctx.stroke();
+      ctx.strokeStyle = "rgba(244, 63, 94, 0.30)";
+      ctx.beginPath(); ctx.arc(toX(1.0), toY(0), 0.18 * 1.18 * scale, Math.PI / 2, Math.PI * 1.5); ctx.stroke();
+      ctx.restore();
+
+      // Glowing goal mouths + metallic goal-post caps
       const gh = 0.36 * scale;
       ctx.fillStyle = "#22d3ee";
-      ctx.fillRect(ox - 4, toY(0) - gh / 2, 10, gh);
+      ctx.fillRect(ox - 6, toY(0) - gh / 2, 12, gh);
       ctx.fillStyle = "#f43f5e";
-      ctx.fillRect(ox + rw - 6, toY(0) - gh / 2, 10, gh);
+      ctx.fillRect(ox + rw - 6, toY(0) - gh / 2, 12, gh);
 
-      for (const o of g.obstacles) {
-        ctx.save();
-        ctx.translate(toX(o.x), toY(o.y));
-        ctx.rotate(o.angle);
+      for (const [px, py, rim] of [
+        [-1.0, -0.18, "#22d3ee"], [-1.0, 0.18, "#22d3ee"],
+        [1.0, -0.18, "#f43f5e"], [1.0, 0.18, "#f43f5e"],
+      ]) {
+        ctx.fillStyle = "#e2e8f0";
+        ctx.strokeStyle = rim;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(toX(px), toY(py), 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
+
+      return off;
+    }
+
+    function drawRink(g) {
+      const canvas = document.getElementById("rink");
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const ctx = canvas.getContext("2d");
+
+      if (!cachedRinkBg.canvas || cachedRinkBg.w !== w || cachedRinkBg.h !== h) {
+        cachedRinkBg = { w, h, canvas: buildOffscreenRink(w, h) };
+      }
+
+      const elapsed = g.match_elapsed_secs || 0;
+      const shakeAmp = Math.max(0, Math.min(1, g.shake_intensity || 0)) * 7.5;
+      const shakeX = Math.sin(elapsed * 73.0) * shakeAmp;
+      const shakeY = Math.cos(elapsed * 97.0) * shakeAmp;
+
+      ctx.fillStyle = "#070d1b";
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      ctx.translate(shakeX, shakeY);
+      ctx.drawImage(cachedRinkBg.canvas, 0, 0);
+
+      const scale = Math.min((w - 64) / 2.0, (h - 48) / 1.0);
+      const rw = 2.0 * scale;
+      const rh = 1.0 * scale;
+      const ox = (w - rw) / 2;
+      const oy = (h - rh) / 2;
+      const toX = x => ox + (x + 1.0) * scale;
+      const toY = y => oy + (y + 0.5) * scale;
+
+      // Goal celebration pulsing border or final-10s clutch warning ticks
+      if (g.goal_flash_side) {
+        const gcol = g.goal_flash_side === "Left" ? "#22d3ee" : "#f43f5e";
+        const pulse = Math.max(0, 1.0 - (g.goal_flash_progress || 0));
+        if (pulse > 0.05) {
+          ctx.strokeStyle = gcol;
+          ctx.lineWidth = 6 + pulse * 6;
+          ctx.strokeRect(ox, oy, rw, rh);
+        }
+      } else if (g.phase === "Playing" && g.remaining_secs <= 10.0) {
+        const cp = 0.5 + 0.5 * Math.sin(elapsed * 10.0);
+        if (cp > 0.35) {
+          ctx.fillStyle = `rgba(239, 68, 68, ${cp * 0.85})`;
+          ctx.fillRect(ox, oy, 34, 4);
+          ctx.fillRect(ox + rw - 34, oy, 34, 4);
+          ctx.fillRect(ox, oy + rh - 4, 34, 4);
+          ctx.fillRect(ox + rw - 34, oy + rh - 4, 34, 4);
+        }
+      }
+
+      // Moving obstacles with hit-flash
+      for (const o of (g.obstacles || [])) {
+        const flash = Math.max(0, Math.min(1, o.hit_flash || 0));
+        const px = toX(o.x), py = toY(o.y);
         const r = o.radius * scale;
+        if (flash > 0.04) {
+          const halo = o.shape === "Circle" ? "#e9d5ff" : o.shape === "Square" ? "#fef08a" : "#a7f3d0";
+          ctx.save();
+          ctx.globalAlpha = flash * 0.85;
+          ctx.strokeStyle = halo;
+          ctx.lineWidth = 3.5;
+          ctx.beginPath(); ctx.arc(px, py, r + 4 + (1 - flash) * 18, 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(o.angle);
         if (o.shape === "Circle") {
-          ctx.fillStyle = "#a855f7";
+          ctx.fillStyle = blendHex("#a855f7", "#ffffff", flash * 0.75);
           ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = "#e9d5ff";
+          ctx.lineWidth = 3;
+          ctx.stroke();
         } else if (o.shape === "Square") {
           const half = r * 0.88;
-          ctx.fillStyle = "#fbbf24";
+          ctx.fillStyle = blendHex("#fbbf24", "#ffffff", flash * 0.8);
           ctx.fillRect(-half, -half, half * 2, half * 2);
         } else {
           const tr = r * 1.12;
-          ctx.fillStyle = "#10b981";
+          ctx.fillStyle = blendHex("#10b981", "#ffffff", flash * 0.8);
           ctx.beginPath();
           ctx.moveTo(tr, 0);
           ctx.lineTo(-0.5 * tr, 0.866 * tr);
@@ -634,22 +890,153 @@
         ctx.restore();
       }
 
-      const mr = 0.072 * scale;
-      for (const [mx, my, col, inner] of [
-        [g.left_x, g.left_y, "#06b6d4", "#ecfeff"],
-        [g.right_x, g.right_y, "#e11d48", "#fff1f2"],
-      ]) {
-        ctx.fillStyle = col;
-        ctx.beginPath(); ctx.arc(toX(mx), toY(my), mr, 0, Math.PI * 2); ctx.fill();
-        ctx.fillStyle = inner;
-        ctx.beginPath(); ctx.arc(toX(mx), toY(my), mr * 0.45, 0, Math.PI * 2); ctx.fill();
+      // Impact shockwaves & radial sparks
+      for (const imp of (g.impacts || [])) {
+        const u = Math.max(0, Math.min(1, imp.age / Math.max(0.001, imp.max_age)));
+        const fade = (1 - u) * (1 - u * 0.35);
+        const ix = toX(imp.x), iy = toY(imp.y);
+        let col = "#38bdf8";
+        if (imp.kind === "Mallet" || imp.kind === "Goal") {
+          col = imp.color_side === "Left" ? "#22d3ee" : imp.color_side === "Right" ? "#f43f5e" : "#facc15";
+        } else if (imp.kind === "GoalPost") {
+          col = "#facc15";
+        } else if (imp.kind === "Obstacle") {
+          col = "#fef08a";
+        }
+        const ringR = imp.kind === "Goal"
+          ? 18 + u * 190
+          : imp.kind === "Mallet"
+            ? 12 + u * (54 + imp.intensity * 42)
+            : imp.kind === "GoalPost"
+              ? 10 + u * 64
+              : 8 + u * (38 + imp.intensity * 26);
+
+        ctx.save();
+        ctx.globalAlpha = fade * 0.88;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 3 + (1 - u) * 2.5;
+        ctx.beginPath(); ctx.arc(ix, iy, ringR, 0, Math.PI * 2); ctx.stroke();
+
+        if ((imp.kind === "Mallet" && imp.intensity > 0.72) || imp.kind === "Goal") {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath(); ctx.arc(ix, iy, ringR * 0.62, 0, Math.PI * 2); ctx.stroke();
+        }
+
+        const count = imp.kind === "Goal" ? 14 : imp.kind === "GoalPost" ? 9 : (imp.kind === "Mallet" && imp.intensity > 0.72) ? 10 : 6;
+        const baseAng = Math.atan2(imp.ny, imp.nx);
+        const spread = imp.kind === "Goal" ? 2.3 : 2.8;
+        ctx.lineCap = "round";
+        ctx.lineWidth = 2.6;
+        for (let i = 0; i < count; i++) {
+          const frac = (i / Math.max(1, count)) - 0.5;
+          const jitter = Math.sin(imp.x * 31.7 + imp.y * 17.3 + i * 2.1) * 0.18;
+          const ang = baseAng + frac * spread + jitter;
+          const spd = imp.kind === "Goal" ? 150 + (i % 3) * 45 : 42 + imp.intensity * 78 + (i % 3) * 14;
+          const d0 = Math.max(4, u * spd);
+          const tail = (10 + imp.intensity * 14) * fade;
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          ctx.strokeStyle = i % 2 === 0 ? col : "#fffbeb";
+          ctx.beginPath();
+          ctx.moveTo(ix + ca * Math.max(0, d0 - tail), iy + sa * Math.max(0, d0 - tail));
+          ctx.lineTo(ix + ca * d0, iy + sa * d0);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
-      ctx.fillStyle = "#cbd5e1";
-      ctx.beginPath(); ctx.arc(toX(g.puck_x), toY(g.puck_y), 0.042 * scale, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = "#f8fafc";
+      // Puck comet trail & Power-Shot overdrive glow
+      const puckSpeed = Math.hypot(g.puck_vx || 0, g.puck_vy || 0);
+      const overdrive = Math.max(0, Math.min(1, (puckSpeed - 1.75) / 1.15));
+      const baseTrail = g.last_hit_side === "Left" ? "#22d3ee" : g.last_hit_side === "Right" ? "#f43f5e" : "#94a3b8";
+      const trailCol = overdrive > 0.05 ? blendHex(baseTrail, "#f97316", overdrive) : baseTrail;
+      const pr = 0.042 * scale;
+      const trail = g.puck_trail || [];
+      for (let i = 0; i < trail.length; i++) {
+        const t = (i + 1) / (trail.length + 1);
+        const [tx, ty] = trail[i];
+        ctx.save();
+        ctx.globalAlpha = t * t * (0.38 + overdrive * 0.28);
+        ctx.fillStyle = trailCol;
+        ctx.beginPath(); ctx.arc(toX(tx), toY(ty), pr * (0.30 + t * 0.62), 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+
+      // Mallets with lightsaber motion streaks & plasma aura
+      const mr = 0.072 * scale;
+      for (const [mx, my, mvx, mvy, spd, col, inner, glowCol] of [
+        [g.left_x, g.left_y, g.left_vx || 0, g.left_vy || 0, g.left_speed || 0, "#06b6d4", "#ecfeff", "#22d3ee"],
+        [g.right_x, g.right_y, g.right_vx || 0, g.right_vy || 0, g.right_speed || 0, "#e11d48", "#fff1f2", "#f43f5e"],
+      ]) {
+        const px = toX(mx), py = toY(my);
+        const glow = Math.max(0, Math.min(1, spd / 2.8));
+        if (spd > 0.45) {
+          const nx = mvx / spd, ny = mvy / spd;
+          for (let s = 1; s <= 3; s++) {
+            const d = s * (6 + glow * 10);
+            ctx.save();
+            ctx.globalAlpha = Math.max(0, (0.28 - s * 0.07) * glow);
+            ctx.fillStyle = glowCol;
+            ctx.beginPath(); ctx.arc(px - nx * d, py - ny * d, mr * (1 - s * 0.12), 0, Math.PI * 2); ctx.fill();
+            ctx.restore();
+          }
+        }
+        if (glow > 0.05) {
+          ctx.save();
+          ctx.globalAlpha = 0.35 + glow * 0.5;
+          ctx.strokeStyle = glowCol;
+          ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.arc(px, py, mr + 5 + glow * 9, 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
+        ctx.fillStyle = col;
+        ctx.beginPath(); ctx.arc(px, py, mr, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = glowCol;
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(px, py, mr * 0.78, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = inner;
+        ctx.beginPath(); ctx.arc(px, py, mr * 0.46, 0, Math.PI * 2); ctx.fill();
+      }
+
+      // Metallic / overdrive plasma puck
+      const px = toX(g.puck_x), py = toY(g.puck_y);
+      if (overdrive > 0.12) {
+        ctx.save();
+        ctx.globalAlpha = 0.45 + overdrive * 0.45;
+        ctx.strokeStyle = blendHex("#fbbf24", "#f97316", overdrive);
+        ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.arc(px, py, pr + 4 + overdrive * 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.restore();
+      }
+      ctx.fillStyle = blendHex("#cbd5e1", "#fef08a", overdrive * 0.75);
+      ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = blendHex("#f8fafc", "#fb923c", overdrive * 0.7);
       ctx.lineWidth = 3;
       ctx.stroke();
+
+      ctx.restore();
+
+      // Goal celebration banner during GoalPause
+      if (g.phase === "GoalPause" && g.goal_flash_side) {
+        const col = g.goal_flash_side === "Left" ? "#22d3ee" : "#f43f5e";
+        const scorerName = g.goal_flash_side === "Left" ? g.left_name : g.right_name;
+        const bw = 420, bh = 110;
+        const bx = (w - bw) / 2, by = (h - bh) / 2;
+        ctx.fillStyle = "rgba(7, 13, 27, 0.90)";
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 14);
+        ctx.fill();
+        ctx.stroke();
+        ctx.textAlign = "center";
+        ctx.fillStyle = col;
+        ctx.font = "900 42px system-ui, sans-serif";
+        ctx.fillText("GOAL!", w / 2, by + 54);
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "700 22px system-ui, sans-serif";
+        ctx.fillText(scorerName, w / 2, by + 90);
+      }
     }
 
     function drawBattleshipHull(ctx, gx, gy, cell, ship, fillStyle, strokeStyle) {

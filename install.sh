@@ -194,6 +194,7 @@ setup_systemd_service() {
             printf 'SupplementaryGroups=%s\n' "$supp_groups"
         fi
         printf 'EnvironmentFile=%s\n' "$ENV_FILE"
+        printf 'StateDirectory=%s\n' "$SERVICE_NAME"
         printf 'ExecStart=%s\n' "$bin_path"
         printf 'Restart=on-failure\n'
         printf 'RestartSec=3\n\n'

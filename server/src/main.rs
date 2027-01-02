@@ -39,8 +39,10 @@ async fn main() {
         );
     }
 
+    let state_dir = cfg.resolve_state_dir();
     let audio_handle = AudioHandle::detached();
-    let (runtime, tv_scene, tv_wakeup) = AppRuntime::new(base_url.clone(), audio_handle.clone());
+    let (runtime, tv_scene, tv_wakeup) =
+        AppRuntime::with_state_dir(base_url.clone(), audio_handle.clone(), Some(state_dir));
     let engine = EngineController::new(
         runtime.clone(),
         tv_scene,

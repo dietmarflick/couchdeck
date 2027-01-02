@@ -1,10 +1,11 @@
 use crate::games::AudioCommand;
-use protocol::Side;
+use protocol::{ObstacleShape, Side};
 use std::f32::consts::{PI, TAU};
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
-const MAX_VOICES: usize = 12;
+const MAX_VOICES: usize = 14;
 const MAX_NAVAL_VOICES: usize = 4;
+const MAX_SWEEP_VOICES: usize = 4;
 
 /// Inharmonic modal ratios producing a bright metallic puck ring.
 const METALLIC_RATIOS: [f32; 5] = [1.0, 2.756, 5.404, 8.933, 13.34];
@@ -413,14 +414,266 @@ impl NavalVoice {
     }
 }
 
+/// Zero-allocation pitch-sweep voice for power-shot sub-bass booms,
+/// circle-bumper pinball boings, and crisp final-10s countdown pips.
+#[derive(Debug, Clone, Copy)]
+struct PitchSweepVoice {
+    active: bool,
+    phase: f32,
+    freq: f32,
+    freq_end: f32,
+    freq_decay: f32,
+    amp: f32,
+    amp_decay: f32,
+    noise_amp: f32,
+    noise_decay: f32,
+    pan: f32,
+}
+
+impl PitchSweepVoice {
+    const INACTIVE: Self = Self {
+        active: false,
+        phase: 0.0,
+        freq: 200.0,
+        freq_end: 100.0,
+        freq_decay: 0.999,
+        amp: 0.0,
+        amp_decay: 0.999,
+        noise_amp: 0.0,
+        noise_decay: 0.99,
+        pan: 0.0,
+    };
+
+    fn trigger_power_boom(&mut self, intensity: f32, pan: f32) {
+        self.active = true;
+        self.phase = 0.0;
+        self.freq = 155.0 + intensity * 35.0;
+        self.freq_end = 42.0;
+        self.freq_decay = (-1.0 / (0.045 * SAMPLE_RATE)).exp();
+        self.amp = 0.42 * intensity.clamp(0.4, 1.0);
+        self.amp_decay = (-1.0 / (0.11 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.28 * intensity.clamp(0.4, 1.0);
+        self.noise_decay = (-1.0 / (0.018 * SAMPLE_RATE)).exp();
+        self.pan = pan.clamp(-1.0, 1.0);
+    }
+
+    fn trigger_boing(&mut self, intensity: f32, pan: f32) {
+        self.active = true;
+        self.phase = 0.0;
+        self.freq = 360.0;
+        self.freq_end = 680.0 + intensity * 120.0;
+        self.freq_decay = (-1.0 / (0.055 * SAMPLE_RATE)).exp();
+        self.amp = 0.34 * intensity.clamp(0.25, 1.0);
+        self.amp_decay = (-1.0 / (0.14 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.0;
+        self.noise_decay = 0.99;
+        self.pan = pan.clamp(-1.0, 1.0);
+    }
+
+    fn trigger_pip(&mut self, freq: f32) {
+        self.active = true;
+        self.phase = 0.0;
+        self.freq = freq;
+        self.freq_end = freq;
+        self.freq_decay = 1.0;
+        self.amp = 0.24;
+        self.amp_decay = (-1.0 / (0.055 * SAMPLE_RATE)).exp();
+        self.noise_amp = 0.0;
+        self.noise_decay = 0.99;
+        self.pan = 0.0;
+    }
+
+    fn next_sample(&mut self, noise: f32) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 0.0);
+        }
+        self.freq = self.freq_end + (self.freq - self.freq_end) * self.freq_decay;
+        self.phase = (self.phase + TAU * self.freq / SAMPLE_RATE) % TAU;
+        let mut mono = self.phase.sin() * self.amp;
+        self.amp *= self.amp_decay;
+
+        if self.noise_amp > 1e-4 {
+            mono += noise * self.noise_amp;
+            self.noise_amp *= self.noise_decay;
+        }
+        if self.amp < 1e-4 && self.noise_amp < 1e-4 {
+            self.active = false;
+        }
+
+        let left_gain = ((1.0 - self.pan) * 0.5).sqrt();
+        let right_gain = ((1.0 + self.pan) * 0.5).sqrt();
+        (mono * left_gain, mono * right_gain)
+    }
+}
+
+/// Zero-allocation brass arena goal horn + crowd cheer swell, and hockey end-of-period buzzer.
+#[derive(Debug, Clone, Copy)]
+struct ArenaHornVoice {
+    active: bool,
+    is_buzzer: bool,
+    elapsed_samples: u32,
+    duration_samples: u32,
+    phases: [f32; 4],
+    freqs: [f32; 4],
+    lp_state: f32,
+    crowd_svf_low: f32,
+    crowd_svf_band: f32,
+    pan: f32,
+}
+
+impl ArenaHornVoice {
+    const INACTIVE: Self = Self {
+        active: false,
+        is_buzzer: false,
+        elapsed_samples: 0,
+        duration_samples: 1,
+        phases: [0.0; 4],
+        freqs: [146.8, 185.0, 220.0, 73.4],
+        lp_state: 0.0,
+        crowd_svf_low: 0.0,
+        crowd_svf_band: 0.0,
+        pan: 0.0,
+    };
+
+    fn trigger_goal_horn(&mut self, pan: f32) {
+        self.active = true;
+        self.is_buzzer = false;
+        self.elapsed_samples = 0;
+        self.duration_samples = (0.95 * SAMPLE_RATE) as u32;
+        self.phases = [0.0; 4];
+        // Rich hockey arena brass foghorn chord (D3 + F#3 + A3 + sub D2)
+        self.freqs = [146.83, 185.00, 220.00, 73.42];
+        self.lp_state = 0.0;
+        self.crowd_svf_low = 0.0;
+        self.crowd_svf_band = 0.0;
+        self.pan = pan.clamp(-0.6, 0.6);
+    }
+
+    fn trigger_buzzer(&mut self) {
+        self.active = true;
+        self.is_buzzer = true;
+        self.elapsed_samples = 0;
+        self.duration_samples = (0.85 * SAMPLE_RATE) as u32;
+        self.phases = [0.0; 4];
+        // Gritty detuned end-of-period hockey arena buzzer
+        self.freqs = [110.0, 116.5, 220.0, 233.0];
+        self.lp_state = 0.0;
+        self.crowd_svf_low = 0.0;
+        self.crowd_svf_band = 0.0;
+        self.pan = 0.0;
+    }
+
+    fn next_sample(&mut self, noise: f32) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 0.0);
+        }
+        self.elapsed_samples += 1;
+        if self.elapsed_samples >= self.duration_samples {
+            self.active = false;
+            return (0.0, 0.0);
+        }
+
+        let t = self.elapsed_samples as f32 / self.duration_samples as f32;
+        let attack = (t / 0.03).clamp(0.0, 1.0);
+        let release = ((1.0 - t) / 0.28).clamp(0.0, 1.0);
+        let env = attack * release;
+
+        let mut osc_sum = 0.0_f32;
+        for i in 0..4 {
+            self.phases[i] = (self.phases[i] + self.freqs[i] / SAMPLE_RATE) % 1.0;
+            let saw = self.phases[i] * 2.0 - 1.0;
+            let weight = if i == 3 { 0.18 } else { 0.27 };
+            osc_sum += saw * weight;
+        }
+
+        let cutoff = if self.is_buzzer { 720.0 } else { 980.0 };
+        let lp_a = (TAU * cutoff / SAMPLE_RATE).clamp(0.01, 0.45);
+        self.lp_state += (osc_sum - self.lp_state) * lp_a;
+
+        let mut mono = self.lp_state * env * (if self.is_buzzer { 0.42 } else { 0.36 });
+
+        if !self.is_buzzer {
+            // Subtle arena crowd/air cheer swell rising & fading behind the goal horn
+            let crowd_env = (t / 0.15).clamp(0.0, 1.0) * ((1.0 - t) / 0.45).clamp(0.0, 1.0);
+            let f = 2.0 * (PI * 1150.0 / SAMPLE_RATE).sin();
+            let high = noise - self.crowd_svf_low - 0.55 * self.crowd_svf_band;
+            self.crowd_svf_band = (self.crowd_svf_band + f * high).clamp(-3.0, 3.0);
+            self.crowd_svf_low = (self.crowd_svf_low + f * self.crowd_svf_band).clamp(-3.0, 3.0);
+            mono += self.crowd_svf_band * crowd_env * 0.16;
+        }
+
+        let left_gain = ((1.0 - self.pan) * 0.5).sqrt();
+        let right_gain = ((1.0 + self.pan) * 0.5).sqrt();
+        (mono * left_gain, mono * right_gain)
+    }
+}
+
+/// Spatial stereo air-table puck glide swoosh modulated by puck speed & X pan.
+#[derive(Debug, Clone, Copy)]
+struct PuckGlideChannel {
+    target_speed: f32,
+    smooth_speed: f32,
+    target_pan: f32,
+    smooth_pan: f32,
+    svf_low: f32,
+    svf_band: f32,
+}
+
+impl PuckGlideChannel {
+    fn new() -> Self {
+        Self {
+            target_speed: 0.0,
+            smooth_speed: 0.0,
+            target_pan: 0.0,
+            smooth_pan: 0.0,
+            svf_low: 0.0,
+            svf_band: 0.0,
+        }
+    }
+
+    fn set_state(&mut self, speed: f32, pan: f32) {
+        self.target_speed = speed.clamp(0.0, 3.6);
+        self.target_pan = pan.clamp(-1.0, 1.0);
+    }
+
+    fn next_sample(&mut self, noise: f32) -> (f32, f32) {
+        let alpha = 1.0 - (-1.0 / (0.025 * SAMPLE_RATE)).exp();
+        self.smooth_speed += (self.target_speed - self.smooth_speed) * alpha;
+        self.smooth_pan += (self.target_pan - self.smooth_pan) * alpha;
+
+        let norm = ((self.smooth_speed - 0.95) / 2.25).clamp(0.0, 1.0);
+        if norm < 1e-4 {
+            self.svf_low *= 0.995;
+            self.svf_band *= 0.995;
+            return (0.0, 0.0);
+        }
+
+        let cutoff = (900.0 + norm * 1700.0).min(SAMPLE_RATE * 0.22);
+        let f = 2.0 * (PI * cutoff / SAMPLE_RATE).sin();
+        let q_damp = 0.24 + (1.0 - norm) * 0.25;
+        let high = noise - self.svf_low - q_damp * self.svf_band;
+        self.svf_band = (self.svf_band + f * high).clamp(-3.0, 3.0);
+        self.svf_low = (self.svf_low + f * self.svf_band).clamp(-3.0, 3.0);
+
+        let mono = self.svf_band * (norm * norm * 0.14);
+        let left_gain = ((1.0 - self.smooth_pan) * 0.5).sqrt();
+        let right_gain = ((1.0 + self.smooth_pan) * 0.5).sqrt();
+        (mono * left_gain, mono * right_gain)
+    }
+}
+
 /// Pure-Rust real-time DSP synthesizer (zero heap allocations in `render_interleaved_i16`).
 pub struct SynthEngine {
     voices: [ModalVoice; MAX_VOICES],
     next_voice: usize,
     naval_voices: [NavalVoice; MAX_NAVAL_VOICES],
     next_naval_voice: usize,
+    sweep_voices: [PitchSweepVoice; MAX_SWEEP_VOICES],
+    next_sweep_voice: usize,
+    arena_horn: ArenaHornVoice,
     left_whoosh: WhooshChannel,
     right_whoosh: WhooshChannel,
+    puck_glide: PuckGlideChannel,
     engine: EngineChannel,
     rng_state: u32,
 }
@@ -438,8 +691,12 @@ impl SynthEngine {
             next_voice: 0,
             naval_voices: [NavalVoice::INACTIVE; MAX_NAVAL_VOICES],
             next_naval_voice: 0,
+            sweep_voices: [PitchSweepVoice::INACTIVE; MAX_SWEEP_VOICES],
+            next_sweep_voice: 0,
+            arena_horn: ArenaHornVoice::INACTIVE,
             left_whoosh: WhooshChannel::new(-0.55),
             right_whoosh: WhooshChannel::new(0.55),
+            puck_glide: PuckGlideChannel::new(),
             engine: EngineChannel::new(),
             rng_state: 0x1234_5678,
         }
@@ -449,9 +706,12 @@ impl SynthEngine {
         match cmd {
             AudioCommand::PuckMalletImpact { intensity, pan } => {
                 let jitter = 0.94 + self.next_unit_f32() * 0.12;
-                let freq = (520.0 + intensity * 260.0) * jitter;
+                let freq = (520.0 + intensity * 280.0) * jitter;
                 self.alloc_voice()
                     .trigger_metallic(freq, intensity, pan, 0.26);
+                if intensity > 0.72 {
+                    self.alloc_sweep_voice().trigger_power_boom(intensity, pan);
+                }
             }
             AudioCommand::PuckRailImpact { intensity, pan } => {
                 let jitter = 0.95 + self.next_unit_f32() * 0.10;
@@ -459,19 +719,60 @@ impl SynthEngine {
                 self.alloc_voice()
                     .trigger_metallic(freq, intensity * 0.85, pan, 0.13);
             }
-            AudioCommand::PuckObstacleImpact { intensity, pan } => {
-                let jitter = 0.92 + self.next_unit_f32() * 0.16;
-                let freq = (680.0 + intensity * 320.0) * jitter;
+            AudioCommand::PuckPostImpact { intensity, pan } => {
+                let jitter = 0.97 + self.next_unit_f32() * 0.06;
+                let freq = (860.0 + intensity * 140.0) * jitter;
                 self.alloc_voice()
-                    .trigger_metallic(freq, intensity * 0.95, pan, 0.22);
+                    .trigger_metallic(freq, (intensity * 1.05).min(1.0), pan, 0.42);
+            }
+            AudioCommand::PuckObstacleImpact {
+                intensity,
+                pan,
+                shape,
+            } => {
+                let jitter = 0.94 + self.next_unit_f32() * 0.12;
+                match shape {
+                    ObstacleShape::Circle => {
+                        self.alloc_sweep_voice().trigger_boing(intensity, pan);
+                        self.alloc_voice().trigger_metallic(
+                            740.0 * jitter,
+                            intensity * 0.75,
+                            pan,
+                            0.14,
+                        );
+                    }
+                    ObstacleShape::Square => {
+                        let freq = (420.0 + intensity * 110.0) * jitter;
+                        self.alloc_voice()
+                            .trigger_metallic(freq, intensity * 0.92, pan, 0.09);
+                    }
+                    ObstacleShape::Triangle => {
+                        let freq = (1120.0 + intensity * 260.0) * jitter;
+                        self.alloc_voice()
+                            .trigger_metallic(freq, intensity * 0.88, pan, 0.28);
+                    }
+                }
             }
             AudioCommand::GoalScored { side } => {
                 let pan = match side {
-                    Side::Left => -0.3,
-                    Side::Right => 0.3,
+                    Side::Left => -0.35,
+                    Side::Right => 0.35,
                 };
-                self.alloc_voice().trigger_chime(440.0, pan);
-                self.alloc_voice().trigger_chime(659.25, -pan);
+                self.arena_horn.trigger_goal_horn(pan);
+                self.alloc_voice().trigger_chime(523.25, pan);
+                self.alloc_voice().trigger_chime(659.25, 0.0);
+                self.alloc_voice().trigger_chime(783.99, -pan);
+            }
+            AudioCommand::PuckDrop => {
+                self.alloc_voice().trigger_metallic(920.0, 0.38, 0.0, 0.08);
+                self.alloc_voice().trigger_metallic(1380.0, 0.24, 0.0, 0.06);
+            }
+            AudioCommand::CountdownTick { urgent } => {
+                let freq = if urgent { 987.77 } else { 659.25 };
+                self.alloc_sweep_voice().trigger_pip(freq);
+            }
+            AudioCommand::AirHockeyBuzzer => {
+                self.arena_horn.trigger_buzzer();
             }
             AudioCommand::MatchEnded => {
                 self.alloc_voice().trigger_chime(523.25, -0.3);
@@ -483,6 +784,9 @@ impl SynthEngine {
             } => {
                 self.left_whoosh.set_speed(left_speed);
                 self.right_whoosh.set_speed(right_speed);
+            }
+            AudioCommand::PuckGlide { speed, pan } => {
+                self.puck_glide.set_state(speed, pan);
             }
             AudioCommand::CountdownBeep { final_go } => {
                 if final_go {
@@ -532,6 +836,7 @@ impl SynthEngine {
             AudioCommand::SilenceContinuous => {
                 self.left_whoosh.set_speed(0.0);
                 self.right_whoosh.set_speed(0.0);
+                self.puck_glide.set_state(0.0, 0.0);
                 self.engine.set_state(0.0, 0.0);
             }
         }
@@ -559,12 +864,29 @@ impl SynthEngine {
                 }
             }
 
+            for sv in &mut self.sweep_voices {
+                if sv.active {
+                    let (vl, vr) = sv.next_sample(noise);
+                    l += vl;
+                    r += vr;
+                }
+            }
+
+            if self.arena_horn.active {
+                let (hl, hr) = self.arena_horn.next_sample(noise);
+                l += hl;
+                r += hr;
+            }
+
             let (wl, wr) = self.left_whoosh.next_sample(noise);
             l += wl;
             r += wr;
             let (wl2, wr2) = self.right_whoosh.next_sample(noise);
             l += wl2;
             r += wr2;
+            let (gl, gr) = self.puck_glide.next_sample(noise);
+            l += gl;
+            r += gr;
             let (el, er) = self.engine.next_sample(noise);
             l += el;
             r += er;
@@ -595,6 +917,12 @@ impl SynthEngine {
         let idx = self.next_naval_voice % MAX_NAVAL_VOICES;
         self.next_naval_voice = self.next_naval_voice.wrapping_add(1);
         &mut self.naval_voices[idx]
+    }
+
+    fn alloc_sweep_voice(&mut self) -> &mut PitchSweepVoice {
+        let idx = self.next_sweep_voice % MAX_SWEEP_VOICES;
+        self.next_sweep_voice = self.next_sweep_voice.wrapping_add(1);
+        &mut self.sweep_voices[idx]
     }
 
     fn next_u32(&mut self) -> u32 {
@@ -706,5 +1034,68 @@ mod tests {
             assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
             assert!(rms(&buf) > 0.01, "expected audible output for {:?}", cmd);
         }
+    }
+
+    #[test]
+    fn air_hockey_enhanced_sfx_produce_bounded_audible_signal() {
+        let mut synth = SynthEngine::new();
+        for cmd in [
+            AudioCommand::PuckMalletImpact {
+                intensity: 0.95,
+                pan: -0.2,
+            },
+            AudioCommand::PuckPostImpact {
+                intensity: 0.85,
+                pan: 1.0,
+            },
+            AudioCommand::PuckObstacleImpact {
+                intensity: 0.8,
+                pan: 0.0,
+                shape: ObstacleShape::Circle,
+            },
+            AudioCommand::PuckObstacleImpact {
+                intensity: 0.8,
+                pan: 0.0,
+                shape: ObstacleShape::Square,
+            },
+            AudioCommand::PuckObstacleImpact {
+                intensity: 0.8,
+                pan: 0.0,
+                shape: ObstacleShape::Triangle,
+            },
+            AudioCommand::GoalScored { side: Side::Left },
+            AudioCommand::PuckDrop,
+            AudioCommand::CountdownTick { urgent: true },
+            AudioCommand::AirHockeyBuzzer,
+        ] {
+            synth.handle_command(cmd);
+            let mut buf = vec![0.0_f32; 4096];
+            synth.render_stereo_f32(&mut buf);
+            assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(rms(&buf) > 0.01, "expected audible output for {:?}", cmd);
+        }
+
+        // Spatial puck glide responds to speed and silences cleanly
+        let mut glide_synth = SynthEngine::new();
+        glide_synth.handle_command(AudioCommand::PuckGlide {
+            speed: 2.8,
+            pan: 0.7,
+        });
+        let mut warmup = vec![0.0_f32; 4096];
+        let mut moving = vec![0.0_f32; 2048];
+        glide_synth.render_stereo_f32(&mut warmup);
+        glide_synth.render_stereo_f32(&mut moving);
+        assert!(moving.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(rms(&moving) > 0.005, "fast puck glide should be audible");
+
+        glide_synth.handle_command(AudioCommand::SilenceContinuous);
+        let mut drain = vec![0.0_f32; 16_000];
+        let mut silent = vec![0.0_f32; 1024];
+        glide_synth.render_stereo_f32(&mut drain);
+        glide_synth.render_stereo_f32(&mut silent);
+        assert!(
+            rms(&silent) < 1e-3,
+            "SilenceContinuous should quiet puck glide"
+        );
     }
 }

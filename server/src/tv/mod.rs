@@ -13,9 +13,10 @@ use protocol::tracks::{
     build_track, point_frame, TrackDefinition, TRACK_WORLD_HALF_H, TRACK_WORLD_HALF_W,
 };
 use protocol::{
-    AirHockeyRenderState, BattleshipPhase, BattleshipRenderState, GameId, GameOptionValue,
-    GameRenderSnapshot, LobbyPhase, ObstacleShape, PlacedShip, PlayerRole, PublicCell, RacePhase,
-    ShipOrientation, ShotOutcome, TopDownRacerRenderState, TvViewSnapshot,
+    AirHockeyImpactKind, AirHockeyRenderState, BattleshipPhase, BattleshipRenderState,
+    DisplayCalibration, GameId, GameOptionValue, GameRenderSnapshot, LobbyPhase, MatchPhase,
+    ObstacleShape, PlacedShip, PlayerRole, PublicCell, RacePhase, ShipOrientation, ShotOutcome,
+    Side, TopDownRacerRenderState, TvViewSnapshot,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -58,6 +59,23 @@ impl TvWakeup {
     }
 }
 
+/// Computes the calibrated safe-area destination rectangle `(left, top, width, height)`
+/// inside a physical framebuffer of size `dst_w x dst_h`.
+pub fn compute_calibrated_viewport(
+    dst_w: usize,
+    dst_h: usize,
+    cal: DisplayCalibration,
+) -> (usize, usize, usize, usize) {
+    let c = cal.clamped();
+    let ml = (dst_w * c.left_tenths as usize) / 1000;
+    let mr = (dst_w * c.right_tenths as usize) / 1000;
+    let mt = (dst_h * c.top_tenths as usize) / 1000;
+    let mb = (dst_h * c.bottom_tenths as usize) / 1000;
+    let inner_w = dst_w.saturating_sub(ml + mr).max(1);
+    let inner_h = dst_h.saturating_sub(mt + mb).max(1);
+    (ml, mt, inner_w, inner_h)
+}
+
 pub trait TvBackend: Send {
     fn name(&self) -> &'static str;
     fn present_xrgb8888(
@@ -65,6 +83,7 @@ pub trait TvBackend: Send {
         width: usize,
         height: usize,
         pixels: &[u32],
+        calibration: DisplayCalibration,
     ) -> Result<(), String>;
     /// Disables HDMI output (DPMS/CRTC off) when entering standby.
     fn power_off(&mut self) {}
@@ -100,6 +119,7 @@ impl TvBackend for HeadlessBackend {
         _width: usize,
         _height: usize,
         _pixels: &[u32],
+        _calibration: DisplayCalibration,
     ) -> Result<(), String> {
         self.frames_presented += 1;
         Ok(())
@@ -140,12 +160,13 @@ pub fn create_tv_backend(headless: bool, drm_device: Option<&str>) -> Box<dyn Tv
     Box::new(HeadlessBackend::new())
 }
 
-/// Pre-rasterized static track surface cache so the non-scrolling track layer
-/// is rendered once per track_id and blitted in <0.5ms per frame on Raspberry Pi 3+.
+/// Pre-rasterized static track & rink surface caches so non-scrolling layers
+/// are rendered once and blitted in <0.5ms per frame on Raspberry Pi 3+.
 #[derive(Default)]
 pub struct TrackSurfaceCache {
     cached_track_id: Option<u8>,
     pixels: Vec<u32>,
+    rink_pixels: Vec<u32>,
 }
 
 pub fn render_scene(canvas: &mut Canvas, scene: &TvSceneBuffer, alpha: f32) {
@@ -161,6 +182,11 @@ pub fn render_scene_with_cache(
 ) {
     canvas.clear(0x000A_0F1E);
 
+    if scene.curr.calibrating && scene.curr.lobby.phase != LobbyPhase::Playing {
+        render_calibration(canvas, scene.curr.calibration);
+        return;
+    }
+
     match scene.curr.lobby.phase {
         LobbyPhase::AwaitingHost | LobbyPhase::Lobby => render_lobby(canvas, &scene.curr),
         LobbyPhase::Playing => match &scene.curr.game {
@@ -171,7 +197,7 @@ pub fn render_scene_with_cache(
                     }
                     _ => curr_ah.clone(),
                 };
-                render_air_hockey(canvas, &state);
+                render_air_hockey(canvas, &state, track_cache);
             }
             Some(GameRenderSnapshot::TopDownRacer(curr_racer)) => {
                 let state = match &scene.prev_game {
@@ -191,6 +217,144 @@ pub fn render_scene_with_cache(
     }
 }
 
+fn render_calibration(canvas: &mut Canvas, cal: DisplayCalibration) {
+    let w = LOGICAL_W as i32;
+    let h = LOGICAL_H as i32;
+    canvas.clear(0x0007_1022);
+
+    // Subtle alignment grid
+    for gx in (80..w).step_by(80) {
+        canvas.fill_rect(gx, 0, 1, h, 0x0013_2340, 1.0);
+    }
+    for gy in (80..h).step_by(80) {
+        canvas.fill_rect(0, gy, w, 1, 0x0013_2340, 1.0);
+    }
+
+    // Exact outer edge neon yellow frame (pixels 0..w-1, 0..h-1)
+    canvas.stroke_rect(0, 0, w, h, 4, 0x00FA_CC15);
+    // Inner cyan reference border 18px inside
+    canvas.stroke_rect(18, 18, w - 36, h - 36, 2, 0x0022_D3EE);
+
+    // Bold corner L-brackets pointing to all 4 corners
+    let blen = 74;
+    let bth = 8;
+    canvas.fill_rect(0, 0, blen, bth, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(0, 0, bth, blen, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(w - blen, 0, blen, bth, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(w - bth, 0, bth, blen, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(0, h - bth, blen, bth, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(0, h - blen, bth, blen, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(w - blen, h - bth, blen, bth, 0x0022_D3EE, 1.0);
+    canvas.fill_rect(w - bth, h - blen, bth, blen, 0x0022_D3EE, 1.0);
+
+    // Edge-touching arrowheads on all 4 sides
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    canvas.draw_line(cx, 56.0, cx, 6.0, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_line(cx - 18.0, 24.0, cx, 4.0, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_line(cx + 18.0, 24.0, cx, 4.0, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_text_centered("TOP", w / 2, 66, 2, 0x00FA_CC15);
+
+    canvas.draw_line(
+        cx,
+        h as f32 - 56.0,
+        cx,
+        h as f32 - 6.0,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_line(
+        cx - 18.0,
+        h as f32 - 24.0,
+        cx,
+        h as f32 - 4.0,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_line(
+        cx + 18.0,
+        h as f32 - 24.0,
+        cx,
+        h as f32 - 4.0,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_text_centered("BOTTOM", w / 2, h - 84, 2, 0x00FA_CC15);
+
+    canvas.draw_line(56.0, cy, 6.0, cy, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_line(24.0, cy - 18.0, 4.0, cy, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_line(24.0, cy + 18.0, 4.0, cy, 5.0, 0x00FA_CC15, 1.0);
+    canvas.draw_text("LEFT", 66, (h / 2) - 8, 2, 0x00FA_CC15);
+
+    canvas.draw_line(
+        w as f32 - 56.0,
+        cy,
+        w as f32 - 6.0,
+        cy,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_line(
+        w as f32 - 24.0,
+        cy - 18.0,
+        w as f32 - 4.0,
+        cy,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_line(
+        w as f32 - 24.0,
+        cy + 18.0,
+        w as f32 - 4.0,
+        cy,
+        5.0,
+        0x00FA_CC15,
+        1.0,
+    );
+    canvas.draw_text("RIGHT", w - 132, (h / 2) - 8, 2, 0x00FA_CC15);
+
+    // Center info card
+    let card_w = 680;
+    let card_h = 260;
+    let bx = (w - card_w) / 2;
+    let by = (h - card_h) / 2;
+    canvas.fill_rect(bx, by, card_w, card_h, 0x000D_162B, 0.94);
+    canvas.stroke_rect(bx, by, card_w, card_h, 3, 0x0038_BDF8);
+    canvas.draw_text_centered("TV SCREEN CALIBRATION", w / 2, by + 28, 4, 0x0038_BDF8);
+    canvas.draw_text_centered(
+        "ADJUST ON PHONE UNTIL ALL 4 YELLOW EDGES ARE VISIBLE",
+        w / 2,
+        by + 88,
+        2,
+        0x00E2_E8F0,
+    );
+    let fmt_pct = |t: u16| format!("{}.{}%", t / 10, t % 10);
+    let row1 = format!(
+        "TOP: {}    BOTTOM: {}",
+        fmt_pct(cal.top_tenths),
+        fmt_pct(cal.bottom_tenths)
+    );
+    let row2 = format!(
+        "LEFT: {}    RIGHT: {}",
+        fmt_pct(cal.left_tenths),
+        fmt_pct(cal.right_tenths)
+    );
+    canvas.draw_text_centered(&row1, w / 2, by + 142, 3, 0x00FA_CC15);
+    canvas.draw_text_centered(&row2, w / 2, by + 184, 3, 0x00FA_CC15);
+    canvas.draw_text_centered(
+        "TAP SAVE & DONE ON PHONE WHEN FINISHED",
+        w / 2,
+        by + 228,
+        2,
+        0x0094_A3B8,
+    );
+}
+
 fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     // Top title banner
     canvas.fill_rect(0, 0, LOGICAL_W as i32, 92, 0x0011_1930, 1.0);
@@ -207,7 +371,7 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
         canvas.draw_text_centered(url, 320, 610, 2, 0x0094_A3B8);
     } else {
         canvas.draw_text_centered("INVITE QR HIDDEN", 320, 360, 3, 0x0094_A3B8);
-        canvas.draw_text_centered("HOST CAN RE-ENABLE IT", 320, 405, 2, 0x0064_748B);
+        canvas.draw_text_centered("ANY PLAYER CAN RE-ENABLE IT", 320, 405, 2, 0x0064_748B);
     }
 
     // Right column: Lobby Roster & Selected Game Options
@@ -298,9 +462,15 @@ fn render_lobby(canvas: &mut Canvas, snap: &TvViewSnapshot) {
     if let Some(reason) = &snap.lobby.start_block_reason {
         canvas.draw_text(reason, 645, 610, 2, 0x00F9_7316);
     } else if snap.lobby.selected_game == GameId::Battleship && snap.lobby.players.len() == 1 {
-        canvas.draw_text("READY! HOST CAN START VS. AI.", 645, 610, 2, 0x0022_C55E);
+        canvas.draw_text(
+            "READY! TAP START VS. AI ON PHONE.",
+            645,
+            610,
+            2,
+            0x0022_C55E,
+        );
     } else {
-        canvas.draw_text("READY! HOST CAN START.", 645, 610, 2, 0x0022_C55E);
+        canvas.draw_text("READY! ANY PLAYER CAN START.", 645, 610, 2, 0x0022_C55E);
     }
 }
 
@@ -353,21 +523,248 @@ fn render_track_minimap(
     );
 }
 
-fn render_air_hockey(canvas: &mut Canvas, state: &AirHockeyRenderState) {
-    // Top HUD bar (72px tall)
-    canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
-    canvas.draw_text(&state.left_name, 40, 22, 3, 0x0022_D3EE);
-    let score_str = format!("{}  -  {}", state.score_left, state.score_right);
-    canvas.draw_text_centered(&score_str, (LOGICAL_W / 2) as i32, 16, 5, 0x00F8_FAFC);
-    let secs = state.remaining_secs.ceil().max(0.0) as u32;
-    let timer_str = format!("{:02}:{:02}", secs / 60, secs % 60);
-    canvas.draw_text(&timer_str, (LOGICAL_W - 220) as i32, 22, 3, 0x00FB_BF24);
+fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let f = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xFF) as f32;
+    let ag = ((a >> 8) & 0xFF) as f32;
+    let ab = (a & 0xFF) as f32;
+    let br = ((b >> 16) & 0xFF) as f32;
+    let bg = ((b >> 8) & 0xFF) as f32;
+    let bb = (b & 0xFF) as f32;
+    let r = (ar + (br - ar) * f) as u32;
+    let g = (ag + (bg - ag) * f) as u32;
+    let bl = (ab + (bb - ab) * f) as u32;
+    (r << 16) | (g << 8) | bl
+}
 
-    // Rink viewport (2:1 aspect centered in remaining 1280x648 area)
+fn rasterize_air_hockey_rink() -> Vec<u32> {
+    let mut bg = Canvas::new(LOGICAL_W, LOGICAL_H);
+    bg.clear(0x0007_0D1B);
+
     let rink_w = 1160.0_f32;
     let rink_h = 580.0_f32;
     let rink_ox = (LOGICAL_W as f32 - rink_w) * 0.5;
     let rink_oy = 72.0 + ((LOGICAL_H as f32 - 72.0) - rink_h) * 0.5;
+    let scale = rink_w / (2.0 * RINK_HALF_W);
+    let to_px = |wx: f32, wy: f32| -> (f32, f32) {
+        (
+            rink_ox + (wx + RINK_HALF_W) * scale,
+            rink_oy + (wy + RINK_HALF_H) * scale,
+        )
+    };
+
+    // Deep cyber-ice surface with subtle vertical sheen bands
+    bg.fill_rect(
+        rink_ox as i32,
+        rink_oy as i32,
+        rink_w as i32,
+        rink_h as i32,
+        0x000B_1326,
+        1.0,
+    );
+    let band_w = 58;
+    let mut bx = rink_ox as i32;
+    let mut even = false;
+    while bx < (rink_ox + rink_w) as i32 {
+        if even {
+            let bw = band_w.min((rink_ox + rink_w) as i32 - bx);
+            bg.fill_rect(bx, rink_oy as i32, bw, rink_h as i32, 0x000E_1830, 0.85);
+        }
+        even = !even;
+        bx += band_w;
+    }
+
+    // Half-tinted subtle neon ambient side-rails
+    let half_w = (rink_w * 0.5) as i32;
+    bg.fill_rect(rink_ox as i32, rink_oy as i32, half_w, 6, 0x0016_4E63, 1.0);
+    bg.fill_rect(
+        rink_ox as i32,
+        (rink_oy + rink_h) as i32 - 6,
+        half_w,
+        6,
+        0x0016_4E63,
+        1.0,
+    );
+    bg.fill_rect(
+        rink_ox as i32 + half_w,
+        rink_oy as i32,
+        half_w,
+        6,
+        0x006B_1230,
+        1.0,
+    );
+    bg.fill_rect(
+        rink_ox as i32 + half_w,
+        (rink_oy + rink_h) as i32 - 6,
+        half_w,
+        6,
+        0x006B_1230,
+        1.0,
+    );
+    bg.fill_rect(
+        rink_ox as i32,
+        rink_oy as i32,
+        6,
+        rink_h as i32,
+        0x0016_4E63,
+        1.0,
+    );
+    bg.fill_rect(
+        (rink_ox + rink_w) as i32 - 6,
+        rink_oy as i32,
+        6,
+        rink_h as i32,
+        0x006B_1230,
+        1.0,
+    );
+
+    // Crisp outer frame
+    bg.stroke_rect(
+        rink_ox as i32 - 2,
+        rink_oy as i32 - 2,
+        rink_w as i32 + 4,
+        rink_h as i32 + 4,
+        2,
+        0x0033_4155,
+    );
+
+    // Centerline & double neon faceoff ring
+    let (cx, cy) = to_px(0.0, 0.0);
+    bg.fill_rect(
+        cx as i32 - 2,
+        rink_oy as i32 + 6,
+        4,
+        rink_h as i32 - 12,
+        0x001E_3A5F,
+        0.95,
+    );
+    bg.stroke_circle(cx, cy, 0.16 * scale, 4.0, 0x001E_3A5F, 0.95);
+    bg.stroke_circle(cx, cy, 0.045 * scale, 2.0, 0x0038_BDF8, 0.45);
+
+    // 4 faceoff dots
+    for (fx, fy, col) in [
+        (-0.55, -0.25, 0x0022_D3EE),
+        (-0.55, 0.25, 0x0022_D3EE),
+        (0.55, -0.25, 0x00F4_3F5E),
+        (0.55, 0.25, 0x00F4_3F5E),
+    ] {
+        let (dx, dy) = to_px(fx, fy);
+        bg.stroke_circle(dx, dy, 0.065 * scale, 2.0, col, 0.22);
+        bg.fill_circle(dx, dy, 5.0, col, 0.45);
+    }
+
+    // Goalie creases
+    let (lgx, lgy) = to_px(-RINK_HALF_W, 0.0);
+    let (rgx, rgy) = to_px(RINK_HALF_W, 0.0);
+    bg.stroke_circle(lgx, lgy, GOAL_HALF_H * 1.18 * scale, 2.5, 0x0022_D3EE, 0.28);
+    bg.stroke_circle(rgx, rgy, GOAL_HALF_H * 1.18 * scale, 2.5, 0x00F4_3F5E, 0.28);
+    bg.fill_rect(
+        0,
+        rink_oy as i32 - 20,
+        rink_ox as i32 - 2,
+        rink_h as i32 + 40,
+        0x0007_0D1B,
+        1.0,
+    );
+    bg.fill_rect(
+        (rink_ox + rink_w) as i32 + 2,
+        rink_oy as i32 - 20,
+        LOGICAL_W as i32 - (rink_ox + rink_w) as i32,
+        rink_h as i32 + 40,
+        0x0007_0D1B,
+        1.0,
+    );
+
+    // Goal mouths (glowing cyan / magenta pockets) + metallic goal-post caps
+    let goal_h_px = (GOAL_HALF_H * 2.0 * scale) as i32;
+    let goal_top = (cy - GOAL_HALF_H * scale) as i32;
+    bg.fill_rect(
+        rink_ox as i32 - 6,
+        goal_top,
+        12,
+        goal_h_px,
+        0x0022_D3EE,
+        0.95,
+    );
+    bg.fill_rect(
+        (rink_ox + rink_w) as i32 - 6,
+        goal_top,
+        12,
+        goal_h_px,
+        0x00F4_3F5E,
+        0.95,
+    );
+    for (px, py, rim) in [
+        (-RINK_HALF_W, -GOAL_HALF_H, 0x0022_D3EE),
+        (-RINK_HALF_W, GOAL_HALF_H, 0x0022_D3EE),
+        (RINK_HALF_W, -GOAL_HALF_H, 0x00F4_3F5E),
+        (RINK_HALF_W, GOAL_HALF_H, 0x00F4_3F5E),
+    ] {
+        let (gx, gy) = to_px(px, py);
+        bg.fill_circle(gx, gy, 7.0, 0x00E2_E8F0, 1.0);
+        bg.stroke_circle(gx, gy, 7.0, 2.0, rim, 0.95);
+    }
+
+    bg.pixels
+}
+
+fn render_air_hockey(
+    canvas: &mut Canvas,
+    state: &AirHockeyRenderState,
+    cache: &mut TrackSurfaceCache,
+) {
+    if cache.rink_pixels.len() != canvas.pixels.len() {
+        cache.rink_pixels = rasterize_air_hockey_rink();
+    }
+    canvas.pixels.copy_from_slice(&cache.rink_pixels);
+
+    // Top HUD bar (72px tall)
+    canvas.fill_rect(0, 0, LOGICAL_W as i32, 72, 0x000F_172A, 1.0);
+    canvas.fill_rect(0, 70, LOGICAL_W as i32, 2, 0x001E_293B, 1.0);
+
+    let left_short: String = state.left_name.chars().take(12).collect();
+    canvas.draw_text(&left_short, 36, 22, 3, 0x0022_D3EE);
+    let right_short: String = state.right_name.chars().take(12).collect();
+    let right_w = (right_short.chars().count() as i32) * 18;
+    canvas.draw_text(
+        &right_short,
+        (LOGICAL_W as i32 - 36 - right_w).max(940),
+        22,
+        3,
+        0x00F4_3F5E,
+    );
+
+    let score_str = format!("{}  -  {}", state.score_left, state.score_right);
+    let score_col = match state.goal_flash_side {
+        Some(Side::Left) => 0x0022_D3EE,
+        Some(Side::Right) => 0x00F4_3F5E,
+        None => 0x00F8_FAFC,
+    };
+    canvas.draw_text_centered(&score_str, (LOGICAL_W / 2) as i32, 16, 5, score_col);
+
+    let secs = state.remaining_secs.ceil().max(0.0) as u32;
+    let clutch = state.phase == MatchPhase::Playing && state.remaining_secs <= 10.0;
+    let clutch_pulse = if clutch {
+        0.5 + 0.5 * (state.match_elapsed_secs * 10.0).sin()
+    } else {
+        0.0
+    };
+    let timer_col = if clutch {
+        blend_rgb(0x00FB_BF24, 0x00EF_4444, clutch_pulse)
+    } else {
+        0x00FB_BF24
+    };
+    let timer_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+    canvas.draw_text(&timer_str, (LOGICAL_W as i32 / 2) + 170, 22, 3, timer_col);
+
+    // Rink viewport + deterministic micro screen-shake
+    let rink_w = 1160.0_f32;
+    let rink_h = 580.0_f32;
+    let shake_amp = state.shake_intensity.clamp(0.0, 1.0) * 7.5;
+    let shake_x = (state.match_elapsed_secs * 73.0).sin() * shake_amp;
+    let shake_y = (state.match_elapsed_secs * 97.0).cos() * shake_amp;
+    let rink_ox = (LOGICAL_W as f32 - rink_w) * 0.5 + shake_x;
+    let rink_oy = 72.0 + ((LOGICAL_H as f32 - 72.0) - rink_h) * 0.5 + shake_y;
     let scale = rink_w / (2.0 * RINK_HALF_W);
 
     let to_px = |wx: f32, wy: f32| -> (f32, f32) {
@@ -377,112 +774,258 @@ fn render_air_hockey(canvas: &mut Canvas, state: &AirHockeyRenderState) {
         )
     };
 
-    // Rink ice surface & glowing border
-    canvas.fill_rect(
-        rink_ox as i32,
-        rink_oy as i32,
-        rink_w as i32,
-        rink_h as i32,
-        0x000E_172B,
-        1.0,
-    );
-    canvas.stroke_rect(
-        rink_ox as i32,
-        rink_oy as i32,
-        rink_w as i32,
-        rink_h as i32,
-        6,
-        0x0033_4155,
-    );
+    // Goal-celebration pulsing neon rink border
+    if let Some(side) = state.goal_flash_side {
+        let gcol = match side {
+            Side::Left => 0x0022_D3EE,
+            Side::Right => 0x00F4_3F5E,
+        };
+        let pulse = (1.0 - state.goal_flash_progress).clamp(0.0, 1.0);
+        if pulse > 0.05 {
+            let thick = 6 + (pulse * 6.0) as i32;
+            canvas.stroke_rect(
+                rink_ox as i32,
+                rink_oy as i32,
+                rink_w as i32,
+                rink_h as i32,
+                thick,
+                gcol,
+            );
+        }
+    } else if clutch && clutch_pulse > 0.35 {
+        let col = 0x00EF_4444;
+        let ox = rink_ox as i32;
+        let oy = rink_oy as i32;
+        let rw = rink_w as i32;
+        let rh = rink_h as i32;
+        canvas.fill_rect(ox, oy, 34, 4, col, clutch_pulse * 0.8);
+        canvas.fill_rect(ox + rw - 34, oy, 34, 4, col, clutch_pulse * 0.8);
+        canvas.fill_rect(ox, oy + rh - 4, 34, 4, col, clutch_pulse * 0.8);
+        canvas.fill_rect(ox + rw - 34, oy + rh - 4, 34, 4, col, clutch_pulse * 0.8);
+    }
 
-    // Centerline & faceoff circle
-    let (cx, cy) = to_px(0.0, 0.0);
-    canvas.fill_rect(
-        cx as i32 - 2,
-        rink_oy as i32 + 6,
-        4,
-        rink_h as i32 - 12,
-        0x001E_3A5F,
-        1.0,
-    );
-    canvas.stroke_circle(cx, cy, 0.16 * scale, 4.0, 0x001E_3A5F, 0.9);
-
-    // Goal mouths (glowing cyan / magenta pockets)
-    let goal_h_px = (GOAL_HALF_H * 2.0 * scale) as i32;
-    let goal_top = (cy - GOAL_HALF_H * scale) as i32;
-    canvas.fill_rect(
-        rink_ox as i32 - 4,
-        goal_top,
-        10,
-        goal_h_px,
-        0x0022_D3EE,
-        0.95,
-    );
-    canvas.fill_rect(
-        (rink_ox + rink_w) as i32 - 6,
-        goal_top,
-        10,
-        goal_h_px,
-        0x00F4_3F5E,
-        0.95,
-    );
-
-    // Moving obstacles
+    // Moving obstacles with white-gold hit-flash & expanding deflection rim
     for obs in &state.obstacles {
         let (ox, oy) = to_px(obs.x, obs.y);
         let r = obs.radius * scale;
+        let flash = obs.hit_flash.clamp(0.0, 1.0);
+        if flash > 0.04 {
+            let halo_col = match obs.shape {
+                ObstacleShape::Circle => 0x00E9_D5FF,
+                ObstacleShape::Square => 0x00FE_F08A,
+                ObstacleShape::Triangle => 0x00A7_F3D0,
+            };
+            canvas.stroke_circle(
+                ox,
+                oy,
+                r + 4.0 + (1.0 - flash) * 18.0,
+                3.5,
+                halo_col,
+                flash * 0.85,
+            );
+        }
         match obs.shape {
             ObstacleShape::Circle => {
-                canvas.fill_circle(ox, oy, r, 0x00A8_55F7, 0.92);
-                canvas.stroke_circle(ox, oy, r, 3.0, 0x00E9_D5FF, 0.9);
+                let fill = blend_rgb(0x00A8_55F7, 0x00FF_FFFF, flash * 0.75);
+                canvas.fill_circle(ox, oy, r, fill, 0.94);
+                canvas.stroke_circle(ox, oy, r, 3.0, 0x00E9_D5FF, 0.95);
             }
             ObstacleShape::Square => {
-                canvas.fill_rotated_square(ox, oy, r * 0.88, obs.angle, 0x00FB_BF24);
+                let fill = blend_rgb(0x00FB_BF24, 0x00FF_FFFF, flash * 0.8);
+                canvas.fill_rotated_square(ox, oy, r * 0.88, obs.angle, fill);
             }
             ObstacleShape::Triangle => {
-                canvas.fill_rotated_triangle(ox, oy, r * 1.12, obs.angle, 0x0010_B981);
+                let fill = blend_rgb(0x0010_B981, 0x00FF_FFFF, flash * 0.8);
+                canvas.fill_rotated_triangle(ox, oy, r * 1.12, obs.angle, fill);
             }
         }
     }
 
-    // Left mallet (Cyan + speed-scaled glow ring)
-    let (lx, ly) = to_px(state.left_x, state.left_y);
-    let mr = MALLET_RADIUS * scale;
-    let lglow = (state.left_speed / 3.0).clamp(0.0, 1.0);
-    if lglow > 0.05 {
-        canvas.stroke_circle(
-            lx,
-            ly,
-            mr + 5.0 + lglow * 8.0,
-            4.0,
-            0x0022_D3EE,
-            0.35 + lglow * 0.45,
-        );
-    }
-    canvas.fill_circle(lx, ly, mr, 0x0006_B6D4, 1.0);
-    canvas.fill_circle(lx, ly, mr * 0.48, 0x00EC_FEFF, 0.9);
+    // Impact shockwaves & deterministic radial sparks
+    for imp in &state.impacts {
+        let u = (imp.age / imp.max_age.max(1e-3)).clamp(0.0, 1.0);
+        let fade = (1.0 - u) * (1.0 - u * 0.35);
+        let (ix, iy) = to_px(imp.x, imp.y);
+        let col = match imp.kind {
+            AirHockeyImpactKind::Mallet => match imp.color_side {
+                Some(Side::Left) => 0x0022_D3EE,
+                Some(Side::Right) => 0x00F4_3F5E,
+                None => 0x00F8_FAFC,
+            },
+            AirHockeyImpactKind::Rail => 0x0038_BDF8,
+            AirHockeyImpactKind::GoalPost => 0x00FA_CC15,
+            AirHockeyImpactKind::Obstacle => 0x00FE_F08A,
+            AirHockeyImpactKind::Goal => match imp.color_side {
+                Some(Side::Left) => 0x0022_D3EE,
+                Some(Side::Right) => 0x00F4_3F5E,
+                None => 0x00FA_CC15,
+            },
+        };
 
-    // Right mallet (Magenta + speed-scaled glow ring)
-    let (rx, ry) = to_px(state.right_x, state.right_y);
-    let rglow = (state.right_speed / 3.0).clamp(0.0, 1.0);
-    if rglow > 0.05 {
-        canvas.stroke_circle(
-            rx,
-            ry,
-            mr + 5.0 + rglow * 8.0,
-            4.0,
-            0x00F4_3F5E,
-            0.35 + rglow * 0.45,
-        );
-    }
-    canvas.fill_circle(rx, ry, mr, 0x00E1_1D48, 1.0);
-    canvas.fill_circle(rx, ry, mr * 0.48, 0x00FF_F1F2, 0.9);
+        let ring_r = match imp.kind {
+            AirHockeyImpactKind::Goal => 18.0 + u * 190.0,
+            AirHockeyImpactKind::Mallet => 12.0 + u * (54.0 + imp.intensity * 42.0),
+            AirHockeyImpactKind::GoalPost => 10.0 + u * 64.0,
+            _ => 8.0 + u * (38.0 + imp.intensity * 26.0),
+        };
+        canvas.stroke_circle(ix, iy, ring_r, 3.0 + (1.0 - u) * 2.5, col, fade * 0.85);
+        if (imp.kind == AirHockeyImpactKind::Mallet && imp.intensity > 0.72)
+            || imp.kind == AirHockeyImpactKind::Goal
+        {
+            canvas.stroke_circle(ix, iy, ring_r * 0.62, 2.5, 0x00FF_FFFF, fade * 0.7);
+        }
 
-    // Metallic puck
-    let (px, py) = to_px(state.puck_x, state.puck_y);
+        let spark_count: usize = match imp.kind {
+            AirHockeyImpactKind::Goal => 14,
+            AirHockeyImpactKind::GoalPost => 9,
+            AirHockeyImpactKind::Mallet if imp.intensity > 0.72 => 10,
+            _ => 6,
+        };
+        let base_angle = imp.ny.atan2(imp.nx);
+        let spread = if imp.kind == AirHockeyImpactKind::Goal {
+            2.3
+        } else {
+            2.8
+        };
+        for s_i in 0..spark_count {
+            let frac = (s_i as f32 / spark_count.max(1) as f32) - 0.5;
+            let jitter = ((imp.x * 31.7 + imp.y * 17.3 + s_i as f32 * 2.1).sin()) * 0.18;
+            let ang = base_angle + frac * spread + jitter;
+            let speed_px = match imp.kind {
+                AirHockeyImpactKind::Goal => 150.0 + (s_i % 3) as f32 * 45.0,
+                _ => 42.0 + imp.intensity * 78.0 + (s_i % 3) as f32 * 14.0,
+            };
+            let dist0 = (u * speed_px).max(4.0);
+            let tail = (10.0 + imp.intensity * 14.0) * fade;
+            let (sa, ca) = ang.sin_cos();
+            let ax = ix + ca * (dist0 - tail).max(0.0);
+            let ay = iy + sa * (dist0 - tail).max(0.0);
+            let bx = ix + ca * dist0;
+            let by = iy + sa * dist0;
+            let spark_col = if s_i % 2 == 0 { col } else { 0x00FF_FBEB };
+            canvas.draw_line(ax, ay, bx, by, 2.6, spark_col, fade * 0.92);
+        }
+    }
+
+    // Velocity-reactive puck comet trail & Power-Shot overdrive glow
+    let puck_speed = state.puck_vx.hypot(state.puck_vy);
+    let overdrive = ((puck_speed - 1.75) / 1.15).clamp(0.0, 1.0);
+    let base_trail_col = match state.last_hit_side {
+        Some(Side::Left) => 0x0022_D3EE,
+        Some(Side::Right) => 0x00F4_3F5E,
+        None => 0x0094_A3B8,
+    };
+    let trail_col = if overdrive > 0.05 {
+        blend_rgb(base_trail_col, 0x00F9_7316, overdrive)
+    } else {
+        base_trail_col
+    };
     let pr = PUCK_RADIUS * scale;
-    canvas.fill_circle(px, py, pr, 0x00CB_D5E1, 1.0);
-    canvas.stroke_circle(px, py, pr * 0.72, 3.0, 0x00F8_FAFC, 0.9);
+    let trail_len = state.puck_trail.len();
+    for (idx, &(tx, ty)) in state.puck_trail.iter().enumerate() {
+        let t = (idx + 1) as f32 / (trail_len + 1) as f32;
+        let (px, py) = to_px(tx, ty);
+        let r = pr * (0.30 + t * 0.62);
+        let a = t * t * (0.36 + overdrive * 0.28);
+        canvas.fill_circle(px, py, r, trail_col, a);
+    }
+
+    // Left & Right mallets with lightsaber motion streaks & plasma aura
+    let mr = MALLET_RADIUS * scale;
+    for (mx, my, mvx, mvy, speed, outer_col, core_col, glow_col) in [
+        (
+            state.left_x,
+            state.left_y,
+            state.left_vx,
+            state.left_vy,
+            state.left_speed,
+            0x0006_B6D4_u32,
+            0x00EC_FEFF_u32,
+            0x0022_D3EE_u32,
+        ),
+        (
+            state.right_x,
+            state.right_y,
+            state.right_vx,
+            state.right_vy,
+            state.right_speed,
+            0x00E1_1D48_u32,
+            0x00FF_F1F2_u32,
+            0x00F4_3F5E_u32,
+        ),
+    ] {
+        let (px, py) = to_px(mx, my);
+        let glow = (speed / 2.8).clamp(0.0, 1.0);
+        if speed > 0.45 {
+            let nx = mvx / speed;
+            let ny = mvy / speed;
+            for step in 1..=3 {
+                let d = step as f32 * (6.0 + glow * 10.0);
+                let a = (0.28 - step as f32 * 0.07) * glow;
+                canvas.fill_circle(
+                    px - nx * d,
+                    py - ny * d,
+                    mr * (1.0 - step as f32 * 0.12),
+                    glow_col,
+                    a,
+                );
+            }
+        }
+        if glow > 0.05 {
+            canvas.stroke_circle(
+                px,
+                py,
+                mr + 5.0 + glow * 9.0,
+                4.0,
+                glow_col,
+                0.35 + glow * 0.50,
+            );
+        }
+        canvas.fill_circle(px, py, mr, outer_col, 1.0);
+        canvas.stroke_circle(px, py, mr * 0.78, 2.0, glow_col, 0.85);
+        canvas.fill_circle(px, py, mr * 0.46, core_col, 0.94);
+    }
+
+    // Metallic / overdrive plasma puck
+    let (px, py) = to_px(state.puck_x, state.puck_y);
+    if overdrive > 0.12 {
+        canvas.stroke_circle(
+            px,
+            py,
+            pr + 4.0 + overdrive * 7.0,
+            3.5,
+            blend_rgb(0x00FB_BF24, 0x00F9_7316, overdrive),
+            0.45 + overdrive * 0.45,
+        );
+    }
+    let puck_body = blend_rgb(0x00CB_D5E1, 0x00FE_F08A, overdrive * 0.75);
+    let puck_rim = blend_rgb(0x00F8_FAFC, 0x00FB_923C, overdrive * 0.7);
+    canvas.fill_circle(px, py, pr, puck_body, 1.0);
+    canvas.stroke_circle(px, py, pr * 0.72, 3.0, puck_rim, 0.95);
+
+    // Goal celebration banner during GoalPause
+    if state.phase == MatchPhase::GoalPause {
+        if let Some(scorer) = state.goal_flash_side {
+            let (name, col) = match scorer {
+                Side::Left => (state.left_name.as_str(), 0x0022_D3EE),
+                Side::Right => (state.right_name.as_str(), 0x00F4_3F5E),
+            };
+            let bw = 460;
+            let bh = 112;
+            let bx = (LOGICAL_W as i32 - bw) / 2;
+            let by = (LOGICAL_H as i32 - bh) / 2;
+            canvas.fill_rect(bx, by, bw, bh, 0x0007_0D1B, 0.90);
+            canvas.stroke_rect(bx, by, bw, bh, 4, col);
+            canvas.draw_text_centered("GOAL!", (LOGICAL_W / 2) as i32, by + 18, 5, col);
+            canvas.draw_text_centered(
+                &name.chars().take(14).collect::<String>(),
+                (LOGICAL_W / 2) as i32,
+                by + 74,
+                3,
+                0x00F8_FAFC,
+            );
+        }
+    }
 }
 
 fn track_viewport() -> (f32, f32, f32) {
@@ -1230,7 +1773,7 @@ fn render_post_game(canvas: &mut Canvas, snap: &TvViewSnapshot) {
         );
     }
     canvas.draw_text_centered(
-        "HOST CAN RETURN TO LOBBY",
+        "ANY PLAYER CAN RETURN TO LOBBY",
         (LOGICAL_W / 2) as i32,
         450,
         3,
@@ -1309,8 +1852,12 @@ pub fn spawn_tv_thread(
                     };
 
                     render_scene_with_cache(&mut canvas, &snapshot, alpha, &mut track_cache);
-                    if let Err(err) = backend.present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels)
-                    {
+                    if let Err(err) = backend.present_xrgb8888(
+                        LOGICAL_W,
+                        LOGICAL_H,
+                        &canvas.pixels,
+                        snapshot.curr.calibration,
+                    ) {
                         tracing::warn!("TV present error ({}); stopping native DRM presenter", err);
                         break;
                     }
@@ -1361,6 +1908,8 @@ mod tests {
                 qr_caption,
                 game: None,
                 outcome: None,
+                calibration: DisplayCalibration::default(),
+                calibrating: false,
             },
             updated_at: Instant::now(),
             sim_dt_secs: 1.0 / 120.0,
@@ -1370,7 +1919,7 @@ mod tests {
         let mut backend = HeadlessBackend::new();
         render_scene(&mut canvas, &scene, 0.5);
         backend
-            .present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels)
+            .present_xrgb8888(LOGICAL_W, LOGICAL_H, &canvas.pixels, scene.curr.calibration)
             .unwrap();
         assert_eq!(backend.frames_presented, 1);
         assert!(
@@ -1431,6 +1980,8 @@ mod tests {
                 qr_caption,
                 game: None,
                 outcome: None,
+                calibration: DisplayCalibration::default(),
+                calibrating: false,
             },
             updated_at: Instant::now(),
             sim_dt_secs: 1.0 / 120.0,
@@ -1486,6 +2037,8 @@ mod tests {
                 qr_caption: None,
                 game: Some(game.render_snapshot()),
                 outcome: None,
+                calibration: DisplayCalibration::default(),
+                calibrating: false,
             },
             updated_at: Instant::now(),
             sim_dt_secs: 1.0 / 120.0,
@@ -1519,5 +2072,41 @@ mod tests {
             canvas.pixels.contains(&0x00FA_CC15),
             "expected aiming reticle yellow pixels in Battleship battle frame"
         );
+    }
+
+    #[test]
+    fn tv_calibration_screen_and_viewport_math() {
+        let cal = DisplayCalibration {
+            left_tenths: 50,
+            right_tenths: 50,
+            top_tenths: 25,
+            bottom_tenths: 25,
+        };
+        let (ml, mt, iw, ih) = compute_calibrated_viewport(1920, 1080, cal);
+        assert_eq!(ml, 96);
+        assert_eq!(mt, 27);
+        assert_eq!(iw, 1920 - 192);
+        assert_eq!(ih, 1080 - 54);
+
+        let lobby = LobbyState::with_calibration(cal);
+        let scene = TvSceneBuffer {
+            prev_game: None,
+            curr: TvViewSnapshot {
+                engine_running: true,
+                lobby: lobby.snapshot(),
+                qr_url: None,
+                qr_caption: None,
+                game: None,
+                outcome: None,
+                calibration: cal,
+                calibrating: true,
+            },
+            updated_at: Instant::now(),
+            sim_dt_secs: 1.0 / 120.0,
+        };
+        let mut canvas = Canvas::new(LOGICAL_W, LOGICAL_H);
+        render_scene(&mut canvas, &scene, 1.0);
+        assert_eq!(canvas.pixels[0], 0x0022_D3EE);
+        assert!(canvas.pixels.contains(&0x00FA_CC15));
     }
 }

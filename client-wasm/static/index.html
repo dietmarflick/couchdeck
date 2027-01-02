@@ -56,6 +56,14 @@
       } catch (_) {}
     };
 
+    window.__couchdeckVibrateGoal = () => {
+      try {
+        if (navigator.vibrate) {
+          navigator.vibrate([40, 30, 80]);
+        }
+      } catch (_) {}
+    };
+
     try {
       const mod = await import("/pkg/couchdeck_client.js");
       await mod.default();
